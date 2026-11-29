@@ -328,7 +328,7 @@ export default function ProjectDetail() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setWorkflowOpen(true)}
+              onClick={() => navigate(`/projects/${projectId}/workflow`)}
               className="gap-2 font-bold rounded-xl border-primary/20 hover:border-primary/50 hover:bg-primary/5 text-primary text-xs shadow-xs"
             >
               <ShieldCheck className="w-4 h-4 text-primary" />

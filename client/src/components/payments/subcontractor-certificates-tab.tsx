@@ -35,6 +35,7 @@ import {
   StatusBadge,
   errorMessage,
   fmtDate,
+  getProjectPayPerms,
   invalidatePayments,
   money,
   useFocusFromUrl,
@@ -399,13 +400,13 @@ export function SubCertDialog({ ctx, defaultProjectId, row, defaultSubcontractor
           {row && editable && (
             <Button variant="outline" disabled={act.isPending || save.isPending || saveAndSubmit.isPending} onClick={() => saveAndSubmit.mutate()}><Send className="w-4 h-4 me-1" /> {t("certificates.send_for_approval")}</Button>
           )}
-          {row?.status === "submitted" && ctx.perms.canApprove && (
+          {row?.status === "submitted" && getProjectPayPerms(ctx, row.projectId).subCertApprove && (
             <>
               <Button disabled={act.isPending || ownCert} title={ownCert ? t("certificates.cannot_approve_own") : undefined} onClick={() => act.mutate({ action: "approve" })}><CheckCircle2 className="w-4 h-4 me-1" /> {t("certificates.approve_cert")}</Button>
               <Button variant="outline" disabled={act.isPending} onClick={() => setRejecting(true)}><XCircle className="w-4 h-4 me-1" /> {t("certificates.reject_cert")}</Button>
             </>
           )}
-          {row?.status === "approved" && ctx.perms.isAccounting && !hasLiveOrder && (
+          {row?.status === "approved" && getProjectPayPerms(ctx, row.projectId).subCertPayment && !hasLiveOrder && (
             <Button onClick={() => onRequestOrder(row.id)}><Banknote className="w-4 h-4 me-1" /> {t("certificates.issue_order")}</Button>
           )}
           {row && isOwner && ["draft", "submitted", "rejected", "approved"].includes(row.status) && !hasLiveOrder && (

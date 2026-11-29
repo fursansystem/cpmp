@@ -225,7 +225,7 @@ export default function ProjectWarehouse() {
             <>
               <Button
                 variant="outline"
-                onClick={() => setWorkflowOpen(true)}
+                onClick={() => navigate(`/projects/${projectId}/workflow?tab=warehouse`)}
                 title="مركز تحكم مسارات العمل"
                 className="rounded-xl gap-1.5 font-bold"
               >

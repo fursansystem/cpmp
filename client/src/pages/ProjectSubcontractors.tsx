@@ -472,7 +472,7 @@ export default function ProjectSubcontractors() {
               variant="outline"
               size="sm"
               className="gap-1.5 font-bold rounded-xl border-primary/25 text-primary hover:bg-primary/5"
-              onClick={() => setWorkflowOpen(true)}
+              onClick={() => navigate(`/projects/${projectId}/workflow?tab=subcontractors`)}
             >
               <ShieldCheck className="w-4 h-4 text-primary" />
               <span>{isAr ? "مركز تحكم سير العمل" : "Workflow Control"}</span>

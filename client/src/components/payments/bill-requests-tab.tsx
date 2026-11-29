@@ -29,6 +29,7 @@ import {
   errorMessage,
   fmtDate,
   getJson,
+  getProjectPayPerms,
   invalidatePayments,
   money,
   paymentsQuery,
@@ -93,7 +94,7 @@ export function BillRequestsTab({ ctx, projectId, rows, orders, purchaseOrders, 
             {enumOptions("bill_request", BILL_REQUEST_STATUSES).map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
           </SelectContent>
         </Select>
-        {ctx.perms.isAccounting && (
+        {getProjectPayPerms(ctx, projectId).billRequest && (
           <Button className="ms-auto" onClick={() => setCreating(true)}>
             <Plus className="w-4 h-4 me-1" /> {t("bill_requests.create_btn")}
           </Button>
@@ -259,7 +260,7 @@ export function CreateBillRequestDialog({ ctx, defaultProjectId, open, onClose, 
             <Label>{t("common.project")}</Label>
             <Select value={projectId} onValueChange={(v) => { setProjectId(v); setForm((f) => ({ ...f, supplierId: "", purchaseOrderId: "", certificateId: "" })); }}>
               <SelectTrigger><SelectValue placeholder={t("common.select_project")} /></SelectTrigger>
-              <SelectContent>{ctx.projects.map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
+              <SelectContent>{ctx.projects.filter((p) => p.wf?.billRequest ?? ctx.perms.isAccounting).map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
             </Select>
           </div>
           {projectId && (
@@ -421,11 +422,11 @@ export function BillRequestDialog({ ctx, row, orders, po, chargebacks, onClose, 
     onError: (e) => toast({ title: t("errors.action_failed"), description: errorMessage(e), variant: "destructive" }),
   });
 
-  const { isAccounting } = ctx.perms;
+  const wf = getProjectPayPerms(ctx, row.projectId);
   const forOrder = row.paymentOrderId ? orders.find((o) => o.id === row.paymentOrderId) ?? null : null;
   const linkedOrders = orders.filter((o) => o.billRequestId === row.id && o.status !== "cancelled");
   const hasLiveOrder = orders.some((o) => o.billRequestId === row.id && ([...OPEN_PAYMENT_ORDER, "paid"] as string[]).includes(o.status));
-  const filesEditable = ["requested", "returned", "submitted"].includes(row.status);
+  const filesEditable = (["requested", "returned"].includes(row.status) && wf.billSubmit) || (row.status === "submitted" && wf.billReceive);
 
   return (
     <PaymentDialog
@@ -448,12 +449,12 @@ export function BillRequestDialog({ ctx, row, orders, po, chargebacks, onClose, 
       )}
       footer={
         <>
-          {["requested", "returned"].includes(row.status) && (
+          {wf.billSubmit && ["requested", "returned"].includes(row.status) && (
             <Button disabled={act.isPending || row.attachments.length === 0 || row.invoices.length === 0} onClick={() => act.mutate({ action: "submit" })}>
               <Send className="w-4 h-4 me-1" /> {t("bill_requests.send_to_accounting")}
             </Button>
           )}
-          {isAccounting && row.status === "submitted" && (
+          {wf.billReceive && row.status === "submitted" && (
             <>
               <Button disabled={act.isPending} onClick={() => act.mutate({ action: "receive" })}>
                 <CheckCircle2 className="w-4 h-4 me-1" /> {t("bill_requests.confirm_receipt")}
@@ -463,12 +464,12 @@ export function BillRequestDialog({ ctx, row, orders, po, chargebacks, onClose, 
               </Button>
             </>
           )}
-          {isAccounting && row.status === "received" && !hasLiveOrder && !row.paymentOrderId && (
+          {wf.orderDraft && row.status === "received" && !hasLiveOrder && !row.paymentOrderId && (
             <Button onClick={() => onCreateOrder(row.id)}>
               <Banknote className="w-4 h-4 me-1" /> {t("bill_requests.issue_order")}
             </Button>
           )}
-          {isAccounting && ["requested", "returned", "submitted"].includes(row.status) && (
+          {(wf.billRequest || wf.billReceive) && ["requested", "returned", "submitted"].includes(row.status) && (
             <Button variant="ghost" className="text-destructive" disabled={act.isPending} onClick={() => act.mutate({ action: "cancel" })}>
               <Ban className="w-4 h-4 me-1" /> {t("bill_requests.cancel_request")}
             </Button>
@@ -510,8 +511,8 @@ export function BillRequestDialog({ ctx, row, orders, po, chargebacks, onClose, 
         ctx={ctx}
         chargebacks={chargebacks}
         row={row}
-        editable={["requested", "returned"].includes(row.status) || (row.status === "submitted" && isAccounting)}
-        canRemove={(i) => i.createdBy === user?.id || isAccounting}
+        editable={(["requested", "returned"].includes(row.status) && wf.billSubmit) || (row.status === "submitted" && wf.billReceive)}
+        canRemove={(i) => i.createdBy === user?.id || wf.billReceive}
       />
 
       {linkedOrders.length > 0 && (
@@ -538,7 +539,7 @@ export function BillRequestDialog({ ctx, row, orders, po, chargebacks, onClose, 
           files={row.attachments}
           editable={filesEditable}
           hint={["requested", "returned"].includes(row.status) ? t("bill_requests.hint_submit") : undefined}
-          canRemove={(f) => f.uploadedBy === user?.id || isAccounting}
+          canRemove={(f) => f.uploadedBy === user?.id || wf.billReceive}
         />
       </div>
     </PaymentDialog>

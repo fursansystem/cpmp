@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { ShoppingCart, Plus, Trash2, Calendar, MapPin, DollarSign, ArrowRight, Building2, CheckCircle2 } from "lucide-react";
+import { ShoppingCart, Plus, Trash2, Calendar, MapPin, DollarSign, ArrowRight, Building2, CheckCircle2, AlertTriangle } from "lucide-react";
 import { MaterialCombobox } from "@/components/procurement/material-combobox";
 import { MaterialFormDialog } from "@/components/material-form-dialog";
 import { useToast } from "@/hooks/use-toast";
@@ -71,6 +71,16 @@ export default function ProjectCreatePo() {
     queryKey: ["/api/materials", { projectId }],
     enabled: !!projectId,
   });
+
+  const { data: workflowPerms } = useQuery<
+    Record<string, { allowed: boolean; hasConfig: boolean; assignedMembers: { id: string; name: string }[] }>
+  >({
+    queryKey: ["/api/projects", projectId, "workflow-permissions"],
+    enabled: !!projectId,
+  });
+
+  const canDraftPo = !workflowPerms?.po_draft?.hasConfig || workflowPerms.po_draft.allowed;
+  const poDrafters = workflowPerms?.po_draft?.assignedMembers?.map((m) => m.name).join("، ");
 
   const handleAddItem = () => {
     setItems((prev) => [
@@ -250,8 +260,9 @@ export default function ProjectCreatePo() {
             <Button
               type="button"
               onClick={() => createPoMutation.mutate()}
-              disabled={createPoMutation.isPending}
-              className="rounded-xl font-bold gap-2 bg-primary text-primary-foreground"
+              disabled={createPoMutation.isPending || !canDraftPo}
+              title={!canDraftPo ? `إنشاء مسودة أمر الشراء مخصص للأعضاء: ${poDrafters || "أعضاء محددين"}` : undefined}
+              className="rounded-xl font-bold gap-2 bg-primary text-primary-foreground disabled:opacity-50"
             >
               {createPoMutation.isPending ? t("create_po.saving") : t("create_po.save_btn")}
             </Button>
@@ -259,7 +270,13 @@ export default function ProjectCreatePo() {
         </div>
       </div>
 
-      <div className="max-w-7xl xl:max-w-[1550px] mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      <div className="max-w-7xl xl:max-w-[1550px] mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-4">
+        {!canDraftPo && (
+          <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-400 text-sm font-bold flex items-center gap-2">
+            <AlertTriangle className="w-5 h-5 shrink-0" />
+            <span>إنشاء مسودة أمر الشراء مخصص للأعضاء: {poDrafters || "أعضاء محددين في مصفوفة سير العمل"}</span>
+          </div>
+        )}
         <div className="bg-background border rounded-2xl shadow-sm p-6 space-y-6">
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-2 md:col-span-2">

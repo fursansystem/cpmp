@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useLocation } from "wouter";
 import { useTranslation } from "react-i18next";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -18,6 +19,7 @@ import {
   Pencil,
   HardHat,
   Percent,
+  Wallet,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -53,6 +55,7 @@ import {
   DEFAULT_VO_THRESHOLD_PERCENT,
   SUBCONTRACTOR_WORKFLOW_STAGES,
 } from "@shared/subcontractor-workflow";
+import { PAYMENTS_WORKFLOW_STAGES } from "@shared/payments-workflow";
 
 interface ProjectWorkflowMatrixDialogProps {
   open: boolean;
@@ -61,9 +64,9 @@ interface ProjectWorkflowMatrixDialogProps {
   defaultTab?: string;
 }
 
-interface WorkflowStageDef {
+export interface WorkflowStageDef {
   key: string;
-  module: "purchase_orders" | "warehouse" | "requests" | "snag_list" | "subcontractors";
+  module: "purchase_orders" | "warehouse" | "requests" | "snag_list" | "subcontractors" | "payments";
   titleAr: string;
   titleEn: string;
   descriptionAr: string;
@@ -72,8 +75,38 @@ interface WorkflowStageDef {
   defaultRuleEn: string;
 }
 
-const WORKFLOW_STAGES: WorkflowStageDef[] = [
+export const WORKFLOW_STAGES: WorkflowStageDef[] = [
   // 1. المشتريات
+  {
+    key: "rfq_create",
+    module: "purchase_orders",
+    titleAr: "إنشاء طلب عرض سعر (RFQ)",
+    titleEn: "Create RFQ",
+    descriptionAr: "العضو المصرح له بإنشاء طلبات عروض الأسعار وتحديد المواد ودعوة الموردين.",
+    descriptionEn: "Member authorized to create RFQs, specify materials, and invite suppliers.",
+    defaultRuleAr: "الوضع الافتراضي: متاح لأي مهندس أو عضو مشارك في المشروع.",
+    defaultRuleEn: "Default: Any assigned project engineer or member.",
+  },
+  {
+    key: "quote_submit",
+    module: "purchase_orders",
+    titleAr: "تسجيل عروض أسعار الموردين",
+    titleEn: "Record Supplier Quotations",
+    descriptionAr: "المسؤول عن إدخال عروض أسعار الموردين وشروط التوريد وإرفاق مستندات العروض الرسمية.",
+    descriptionEn: "Member authorized to record supplier quotes and upload official quotation documents.",
+    defaultRuleAr: "الوضع الافتراضي: مسؤول المشتريات أو أي عضو في المشروع.",
+    defaultRuleEn: "Default: Procurement officer or any project member.",
+  },
+  {
+    key: "rfq_award",
+    module: "purchase_orders",
+    titleAr: "المقارنة والترسية وإصدار الأوامر",
+    titleEn: "Compare, Award & Issue POs",
+    descriptionAr: "العضو المخوّل بمراجعة مقارنة الأسعار واعتماد ترسية البنود وتوليد أوامر الشراء للموردين الفائزين.",
+    descriptionEn: "Member authorized to review price comparison, award items, and generate POs.",
+    defaultRuleAr: "الوضع الافتراضي: مدير المشتريات أو مدير المشروع.",
+    defaultRuleEn: "Default: Procurement Manager or Project Manager.",
+  },
   {
     key: "po_draft",
     module: "purchase_orders",
@@ -253,6 +286,9 @@ const WORKFLOW_STAGES: WorkflowStageDef[] = [
 
   // 5. مقاولو الباطن والعقود والمستخلصات (Subcontractors Standard Workflow)
   ...SUBCONTRACTOR_WORKFLOW_STAGES,
+
+  // 6. المدفوعات والمالية (Payments & Finance Workflow)
+  ...PAYMENTS_WORKFLOW_STAGES,
 ];
 
 export function ProjectWorkflowMatrixDialog({
@@ -261,6 +297,15 @@ export function ProjectWorkflowMatrixDialog({
   projectId,
   defaultTab = "purchase_orders",
 }: ProjectWorkflowMatrixDialogProps) {
+  const [, navigate] = useLocation();
+
+  useEffect(() => {
+    if (open && projectId) {
+      navigate(`/projects/${projectId}/workflow?tab=${defaultTab || "purchase_orders"}`);
+      onOpenChange(false);
+    }
+  }, [open, projectId, defaultTab, onOpenChange, navigate]);
+
   const { i18n } = useTranslation(["common", "warehouse"]);
   const isArabic = i18n.language === "ar";
   const { toast } = useToast();
@@ -425,6 +470,7 @@ export function ProjectWorkflowMatrixDialog({
     { key: "requests", labelAr: "طلبات الفحص الهندسية", labelEn: "Inspection Requests", icon: FileCheck2 },
     { key: "snag_list", labelAr: "قائمة الملاحظات", labelEn: "Snag List", icon: Layers },
     { key: "subcontractors", labelAr: "مقاولو الباطن", labelEn: "Subcontractors", icon: HardHat },
+    { key: "payments", labelAr: "المدفوعات والمالية", labelEn: "Payments & Finance", icon: Wallet },
   ];
 
   return (
@@ -463,7 +509,7 @@ export function ProjectWorkflowMatrixDialog({
             className="flex-1 flex flex-col overflow-hidden"
           >
             <div className="px-6 pt-3 border-b border-border bg-muted/20">
-              <TabsList className="grid grid-cols-2 sm:grid-cols-5 w-full h-auto min-h-11 bg-muted/60 p-1 rounded-xl gap-1">
+              <TabsList className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 w-full h-auto min-h-11 bg-muted/60 p-1 rounded-xl gap-1">
                 {modulesTabs.map((tab) => {
                   const Icon = tab.icon;
                   return (

@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useSearch } from "wouter";
-import { ArrowLeft, BarChart3, Wallet, Hourglass, FileText, Banknote, ShieldAlert, Landmark } from "lucide-react";
+import { ArrowLeft, BarChart3, Wallet, Hourglass, FileText, Banknote, ShieldAlert, Landmark, ShieldCheck } from "lucide-react";
+import { useAuth } from "@/lib/auth";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -18,7 +19,7 @@ import { SubcontractorCertificatesTab } from "@/components/payments/subcontracto
 import { ReportsTab } from "@/components/payments/reports-tab";
 import type { ReportId } from "@/components/payments/reports-library-tab";
 import { PaymentActionButtons } from "@/components/payments/payment-actions";
-import { getJson, money, paymentsQuery, type PaymentsContext, type PaymentsOverview } from "@/components/payments/payments-common";
+import { getJson, getProjectPayPerms, money, paymentsQuery, type PaymentsContext, type PaymentsOverview } from "@/components/payments/payments-common";
 import { useTranslation } from "react-i18next";
 
 const query = (key: string) => {
@@ -56,7 +57,9 @@ function CountBadge({ n }: { n: number }) {
 }
 
 export default function Payments() {
-  const { t } = useTranslation("payments");
+  const { t, i18n } = useTranslation("payments");
+  const isAr = (i18n.language || "ar").startsWith("ar");
+  const { user } = useAuth();
   const [, navigate] = useLocation();
   // Licences moved to their own section (الرخص والمعاملات); old links to the tab land there
   useEffect(() => {
@@ -102,18 +105,35 @@ export default function Payments() {
   const overview: PaymentsOverview = data ?? { billRequests: [], orders: [], subcontractorCertificates: [], subcontractors: [], chargebacks: [], permits: [], fines: [], purchaseOrders: [], suppliers: [] };
   const projectName = projectId === "all" ? t("common.all_projects") : ctx.projects.find((p) => p.id === projectId)?.name ?? "";
 
-  // What is waiting on somebody, shown on the tabs
+  // What is waiting on somebody, shown on the tabs (honors per-project Workflow Control delegation)
   const actionable = {
-    // certificates waiting on this user: approvers decide, accounting pays what is approved
-    subCerts: overview.subcontractorCertificates.filter((c) =>
-      (ctx.perms.canApprove && c.status === "submitted") ||
-      (ctx.perms.isAccounting && c.status === "approved" && !overview.orders.some((o) => o.subcontractorCertificateId === c.id && isStandingIpcOrderStatus(o.status)))).length,
-    bills: overview.billRequests.filter((b) => ["requested", "returned"].includes(b.status) || (ctx.perms.isAccounting && b.status === "submitted")).length,
-    orders: overview.orders.filter((o) =>
-      (ctx.perms.canApprove && (o.status === "pending_approval" || o.status === "requested")) ||
-      (ctx.perms.isAccounting && (o.status === "approved" || o.status === "request_approved"))).length,
+    subCerts: overview.subcontractorCertificates.filter((c) => {
+      const wf = getProjectPayPerms(ctx, c.projectId);
+      return (
+        (wf.subCertApprove && c.status === "submitted") ||
+        (wf.subCertPayment && c.status === "approved" && !overview.orders.some((o) => o.subcontractorCertificateId === c.id && isStandingIpcOrderStatus(o.status)))
+      );
+    }).length,
+    bills: overview.billRequests.filter((b) => {
+      const wf = getProjectPayPerms(ctx, b.projectId);
+      return (wf.billSubmit && ["requested", "returned"].includes(b.status)) || (wf.billReceive && b.status === "submitted");
+    }).length,
+    orders: overview.orders.filter((o) => {
+      const wf = getProjectPayPerms(ctx, o.projectId);
+      return (
+        (wf.orderApprove && (o.status === "pending_approval" || o.status === "requested")) ||
+        (wf.orderDraft && o.status === "request_approved") ||
+        (wf.orderPay && o.status === "approved")
+      );
+    }).length,
     fines: overview.fines.filter((f) => ["open", "under_appeal"].includes(f.status) || (ctx.perms.canApprove && f.status === "waiver_requested")).length,
   };
+
+  const canManageWorkflow =
+    user?.organizationSectorType !== "Consultant" &&
+    (user?.role === "super_admin" || user?.role !== "user");
+  const workflowTargetProjectId =
+    projectId !== "all" ? projectId : ctx.projects.length === 1 ? ctx.projects[0].id : null;
 
   // The summary row above the tabs, for the project selected
   const stats = {
@@ -153,7 +173,19 @@ export default function Payments() {
           </p>
         </div>
         {ctx.projects.length > 0 && (
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            {canManageWorkflow && workflowTargetProjectId && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="gap-1.5 font-bold rounded-xl border-primary/25 text-primary hover:bg-primary/5 h-10"
+                onClick={() => navigate(`/projects/${workflowTargetProjectId}/workflow?tab=payments`)}
+                data-testid="button-payments-workflow-control"
+              >
+                <ShieldCheck className="w-4 h-4 text-primary" />
+                <span>{isAr ? "مركز تحكم سير العمل" : "Workflow Control"}</span>
+              </Button>
+            )}
             <Select value={projectId} onValueChange={setProjectId}>
               <SelectTrigger className="w-[260px]" data-testid="select-payments-project"><SelectValue /></SelectTrigger>
               <SelectContent>

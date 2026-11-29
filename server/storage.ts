@@ -315,6 +315,10 @@ export interface IStorage {
     userId: string,
     projectId: string
   ): Promise<Record<string, { allowed: boolean; hasConfig: boolean; assignedMembers: { id: string; name: string }[] }>>;
+  getProjectsWorkflowPermissions(
+    userId: string,
+    projectIds: string[]
+  ): Promise<Record<string, Record<string, { allowed: boolean; hasConfig: boolean; assignedMembers: { id: string; name: string }[] }>>>;
   getWorkflowStageUserIds(projectId: string, stage: string): Promise<{ hasConfig: boolean; userIds: string[] }>;
 
 
@@ -6831,6 +6835,9 @@ export class DatabaseStorage implements IStorage {
     }
 
     const KNOWN_STAGES = [
+      "rfq_create",
+      "quote_submit",
+      "rfq_award",
       "po_draft",
       "po_approve",
       "wh_receive",
@@ -6857,6 +6864,13 @@ export class DatabaseStorage implements IStorage {
       "sub_cert_approve",
       "sub_cert_payment",
       "sub_settlement_chargeback",
+      "pay_bill_request",
+      "pay_bill_submit",
+      "pay_bill_receive",
+      "pay_transfer_request",
+      "pay_order_draft",
+      "pay_order_approve",
+      "pay_order_pay",
     ];
 
     const result: Record<string, { allowed: boolean; hasConfig: boolean; assignedMembers: { id: string; name: string }[] }> = {};
@@ -6892,6 +6906,92 @@ export class DatabaseStorage implements IStorage {
     }
 
     return result;
+  }
+
+  async getProjectsWorkflowPermissions(
+    userId: string,
+    projectIds: string[]
+  ): Promise<Record<string, Record<string, { allowed: boolean; hasConfig: boolean; assignedMembers: { id: string; name: string }[] }>>> {
+    const out: Record<string, Record<string, { allowed: boolean; hasConfig: boolean; assignedMembers: { id: string; name: string }[] }>> = {};
+    const uniqueProjectIds = Array.from(new Set(projectIds.filter(Boolean)));
+    if (uniqueProjectIds.length === 0) return out;
+
+    const [[user], userLinks, assignmentRows] = await Promise.all([
+      db.select().from(users).where(eq(users.id, userId)),
+      db
+        .select({ teamMemberId: userTeamMembers.teamMemberId })
+        .from(userTeamMembers)
+        .where(eq(userTeamMembers.userId, userId)),
+      db
+        .select({
+          projectId: projectWorkflowAssignments.projectId,
+          stage: projectWorkflowAssignments.stage,
+          teamMemberId: projectWorkflowAssignments.teamMemberId,
+          memberName: teamMembers.name,
+        })
+        .from(projectWorkflowAssignments)
+        .leftJoin(teamMembers, eq(projectWorkflowAssignments.teamMemberId, teamMembers.id))
+        .where(inArray(projectWorkflowAssignments.projectId, uniqueProjectIds)),
+    ]);
+
+    const isSuperAdmin = user?.role === "super_admin";
+    const userTeamMemberIds = new Set(userLinks.map((l) => l.teamMemberId));
+
+    const byProject = new Map<string, Record<string, { assignedMemberIds: Set<string>; assignedMembers: { id: string; name: string }[] }>>();
+    for (const pid of uniqueProjectIds) byProject.set(pid, {});
+
+    for (const row of assignmentRows) {
+      if (!row.teamMemberId) continue;
+      const projMap = byProject.get(row.projectId);
+      if (!projMap) continue;
+      if (!projMap[row.stage]) {
+        projMap[row.stage] = { assignedMemberIds: new Set(), assignedMembers: [] };
+      }
+      if (!projMap[row.stage].assignedMemberIds.has(row.teamMemberId)) {
+        projMap[row.stage].assignedMemberIds.add(row.teamMemberId);
+        projMap[row.stage].assignedMembers.push({
+          id: row.teamMemberId,
+          name: row.memberName || "",
+        });
+      }
+    }
+
+    const STAGES = [
+      "sub_contract_manage",
+      "sub_vo_approve",
+      "sub_cert_prepare",
+      "sub_cert_approve",
+      "sub_cert_payment",
+      "sub_settlement_chargeback",
+      "pay_bill_request",
+      "pay_bill_submit",
+      "pay_bill_receive",
+      "pay_transfer_request",
+      "pay_order_draft",
+      "pay_order_approve",
+      "pay_order_pay",
+    ];
+
+    for (const pid of uniqueProjectIds) {
+      const grouped = byProject.get(pid) ?? {};
+      const stageMap: Record<string, { allowed: boolean; hasConfig: boolean; assignedMembers: { id: string; name: string }[] }> = {};
+      for (const stage of STAGES) {
+        const cfg = grouped[stage];
+        if (!cfg || cfg.assignedMemberIds.size === 0) {
+          stageMap[stage] = { allowed: true, hasConfig: false, assignedMembers: [] };
+        } else {
+          const isAllowed = isSuperAdmin || Array.from(userTeamMemberIds).some((id) => cfg.assignedMemberIds.has(id));
+          stageMap[stage] = {
+            allowed: isAllowed,
+            hasConfig: true,
+            assignedMembers: cfg.assignedMembers,
+          };
+        }
+      }
+      out[pid] = stageMap;
+    }
+
+    return out;
   }
 
   async getWorkflowStageUserIds(projectId: string, stage: string): Promise<{ hasConfig: boolean; userIds: string[] }> {

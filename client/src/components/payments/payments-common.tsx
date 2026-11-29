@@ -12,6 +12,7 @@ import { apiRequest } from "@/lib/queryClient";
 import { money, fmtDate, fmtDateTime } from "@/lib/i18n-format";
 import { cn } from "@/lib/utils";
 import type { PaymentEntityType, PoSummary } from "@shared/payments";
+import type { ProjectPaymentsPermissions } from "@shared/payments-workflow";
 import { enumText, type EnumGroup } from "@/lib/enums";
 import { useTranslation } from "react-i18next";
 
@@ -533,7 +534,38 @@ export function ActivityHistory({ entityType, entityId, group }: { entityType: P
 export interface PaymentsContext {
   perms: { isAccounting: boolean; canApprove: boolean };
   vatPercent?: number;
-  projects: { id: string; name: string; canRequest: boolean }[];
+  projects: { id: string; name: string; canRequest: boolean; wf?: ProjectPaymentsPermissions }[];
+}
+
+export function getProjectPayPerms(ctx: PaymentsContext, projectId?: string | null): ProjectPaymentsPermissions {
+  const proj = projectId && projectId !== "all" ? ctx.projects.find((p) => p.id === projectId) : undefined;
+  if (proj?.wf) return proj.wf;
+  if (!projectId || projectId === "all") {
+    return {
+      billRequest: ctx.projects.some((p) => p.wf?.billRequest ?? ctx.perms.isAccounting),
+      billSubmit: ctx.projects.some((p) => p.wf?.billSubmit ?? true),
+      billReceive: ctx.projects.some((p) => p.wf?.billReceive ?? ctx.perms.isAccounting),
+      transferRequest: ctx.projects.some((p) => p.wf?.transferRequest ?? p.canRequest),
+      orderDraft: ctx.projects.some((p) => p.wf?.orderDraft ?? ctx.perms.isAccounting),
+      orderApprove: ctx.projects.some((p) => p.wf?.orderApprove ?? ctx.perms.canApprove),
+      orderPay: ctx.projects.some((p) => p.wf?.orderPay ?? ctx.perms.isAccounting),
+      subCertPrepare: ctx.projects.some((p) => p.wf?.subCertPrepare ?? true),
+      subCertApprove: ctx.projects.some((p) => p.wf?.subCertApprove ?? ctx.perms.canApprove),
+      subCertPayment: ctx.projects.some((p) => p.wf?.subCertPayment ?? ctx.perms.isAccounting),
+    };
+  }
+  return {
+    billRequest: ctx.perms.isAccounting,
+    billSubmit: true,
+    billReceive: ctx.perms.isAccounting,
+    transferRequest: Boolean(proj?.canRequest),
+    orderDraft: ctx.perms.isAccounting,
+    orderApprove: ctx.perms.canApprove,
+    orderPay: ctx.perms.isAccounting,
+    subCertPrepare: true,
+    subCertApprove: ctx.perms.canApprove,
+    subCertPayment: ctx.perms.isAccounting,
+  };
 }
 
 export function useSystemVatRate(fallback = 15): number {

@@ -419,7 +419,7 @@ export default function ProjectDeliveries({
                               <Paperclip className="w-4 h-4 me-2.5 text-primary" /> Preview Document
                             </DropdownMenuItem>
                           )}
-                          {paymentRoles.mode && (
+                          {(paymentRoles.canBillRequest || paymentRoles.canTransferRequest) && (
                             <DropdownMenuItem
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -428,7 +428,7 @@ export default function ProjectDeliveries({
                               className="font-bold rounded-lg m-1 py-2 text-xs"
                             >
                               <Banknote className="w-4 h-4 me-2.5 text-primary" />
-                              {paymentRoles.mode === "accounting" ? "Request invoice for this delivery" : "Request a transfer"}
+                              {paymentRoles.canBillRequest ? "Request invoice for this delivery" : "Request a transfer"}
                             </DropdownMenuItem>
                           )}
                           <DropdownMenuSeparator />
@@ -807,9 +807,9 @@ export default function ProjectDeliveries({
         </AlertDialogContent>
       </AlertDialog>
 
-      {paymentDelivery && paymentRoles.mode && (
+      {paymentDelivery && (paymentRoles.canBillRequest || paymentRoles.canTransferRequest) && (
         <PaymentActionDialog
-          mode={paymentRoles.mode === "accounting" ? "bill" : "request"}
+          mode={paymentRoles.canBillRequest ? "bill" : "request"}
           onClose={() => setPaymentDelivery(null)}
           context={{
             projectId: projectId ?? "",

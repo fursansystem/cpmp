@@ -15,7 +15,7 @@ import { RefLink } from "@/components/procurement/ref-link";
 import { CreateBillRequestDialog, type BillRequestPrefill } from "./bill-requests-tab";
 import { CreateOrderDialog } from "./orders-tab";
 import { FineDialog, type DeductionPrefill } from "./clearances-fines-tab";
-import { PaymentDialog, PoCard, StatusBadge, errorMessage, fmtDate, getJson, invalidatePayments, money, paymentsQuery, type PaymentsContext, type PaymentsOverview } from "./payments-common";
+import { PaymentDialog, PoCard, StatusBadge, errorMessage, fmtDate, getJson, getProjectPayPerms, invalidatePayments, money, paymentsQuery, type PaymentsContext, type PaymentsOverview } from "./payments-common";
 
 // What a page knows when it starts a payment action. Whatever is missing, the person fills in.
 export interface PaymentContext {
@@ -46,14 +46,18 @@ export function usePaymentRoles(projectId: string) {
     enabled: !!projectId && !!ctx,
     meta: paymentsQuery,
   });
-  const project = ctx?.projects.find((p) => p.id === projectId);
-  // With no project chosen yet (the Payments page across all projects) it is enough that they may request on one of them
-  const mayRequest = !ctx ? false : projectId ? !!project?.canRequest : ctx.projects.some((p) => p.canRequest);
+  const wf = ctx ? getProjectPayPerms(ctx, projectId || "all") : null;
+  const canBillRequest = Boolean(wf?.billRequest);
+  const canOrderDraft = Boolean(wf?.orderDraft);
+  const canTransferRequest = Boolean(wf?.transferRequest);
   return {
     ctx,
     overview,
-    // accounting issues orders and asks for originals; everyone else on the project (except the consultant) asks for a transfer
-    mode: !ctx ? null : ctx.perms.isAccounting ? ("accounting" as const) : mayRequest ? ("requester" as const) : null,
+    canBillRequest,
+    canOrderDraft,
+    canTransferRequest,
+    // Backward-compatible mode: "accounting" when user can request originals or draft orders, otherwise "requester" if allowed
+    mode: !ctx ? null : (canBillRequest || canOrderDraft) ? ("accounting" as const) : canTransferRequest ? ("requester" as const) : null,
     ready: !!ctx && !!overview,
   };
 }
@@ -102,26 +106,26 @@ export function PaymentActionDialog({ mode, context, onClose }: { mode: PaymentM
   return null;
 }
 
-// Buttons for the person's role. Accounting gets "request the original invoices" and "payment order";
-// everyone else on the project (except the consultant's team) gets "request a transfer".
+// Buttons for the person's role & Workflow Control delegation.
 export function PaymentActionButtons({ context, size = "sm" }: { context: PaymentContext; size?: "sm" | "default" }) {
   const { t } = useTranslation("payments");
-  const { mode } = usePaymentRoles(context.projectId);
+  const { canBillRequest, canOrderDraft, canTransferRequest } = usePaymentRoles(context.projectId);
   const [open, setOpen] = useState<PaymentMode | null>(null);
-  if (!mode) return null;
+  if (!canBillRequest && !canOrderDraft && !canTransferRequest) return null;
 
   return (
     <>
-      {mode === "accounting" ? (
-        <>
-          <Button variant="outline" size={size} className="rounded-xl gap-1.5" onClick={() => setOpen("bill")}>
-            <FilePlus2 className="w-4 h-4" /> {t("actions.bill_request_originals")}
-          </Button>
-          <Button variant="outline" size={size} className="rounded-xl gap-1.5" onClick={() => setOpen("order")}>
-            <Banknote className="w-4 h-4" /> {t("actions.payment_order")}
-          </Button>
-        </>
-      ) : (
+      {canBillRequest && (
+        <Button variant="outline" size={size} className="rounded-xl gap-1.5" onClick={() => setOpen("bill")}>
+          <FilePlus2 className="w-4 h-4" /> {t("actions.bill_request_originals")}
+        </Button>
+      )}
+      {canOrderDraft && (
+        <Button variant="outline" size={size} className="rounded-xl gap-1.5" onClick={() => setOpen("order")}>
+          <Banknote className="w-4 h-4" /> {t("actions.payment_order")}
+        </Button>
+      )}
+      {!canOrderDraft && canTransferRequest && (
         <Button variant="outline" size={size} className="rounded-xl gap-1.5" onClick={() => setOpen("request")}>
           <HandCoins className="w-4 h-4" /> {t("actions.request_transfer")}
         </Button>
@@ -178,7 +182,7 @@ function RequestTransferDialog({ ctx, context, onClose }: { ctx: PaymentsContext
     meta: paymentsQuery,
   });
 
-  const goesToManagerFirst = !ctx.perms.canApprove;
+  const goesToManagerFirst = !getProjectPayPerms(ctx, projectId || context.projectId).orderApprove;
   const send = useMutation({
     mutationFn: async () =>
       apiRequest("POST", "/api/payments/orders/request", {

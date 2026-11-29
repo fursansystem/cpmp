@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Check, Clock, Lock, ShoppingCart } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -30,6 +30,17 @@ const money = (n: number) =>
 export function RfqAwardMatrix({ rfq, quotations, orderedItems, projectId, onCreated, onViewQuotation }: Props) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
+
+  const { data: workflowPerms } = useQuery<
+    Record<string, { allowed: boolean; hasConfig: boolean; assignedMembers: { id: string; name: string }[] }>
+  >({
+    queryKey: ["/api/projects", projectId, "workflow-permissions"],
+    enabled: !!projectId,
+  });
+
+  const canAwardRfq = !workflowPerms?.rfq_award?.hasConfig || workflowPerms.rfq_award.allowed;
+  const rfqAwarders = workflowPerms?.rfq_award?.assignedMembers?.map((m) => m.name).join("، ");
+
   // rfqItemId -> quotationId chosen for that item
   const [selection, setSelection] = useState<Record<string, string>>({});
 
@@ -282,8 +293,9 @@ export function RfqAwardMatrix({ rfq, quotations, orderedItems, projectId, onCre
             </div>
             <Button
               onClick={() => createMutation.mutate()}
-              disabled={selectedOpen.length === 0 || createMutation.isPending}
-              className="gap-1.5"
+              disabled={selectedOpen.length === 0 || createMutation.isPending || !canAwardRfq}
+              title={!canAwardRfq ? `المقارنة والترسية وإصدار أوامر الشراء مخصصة للأعضاء: ${rfqAwarders || "أعضاء محددين"}` : undefined}
+              className="gap-1.5 disabled:opacity-50"
             >
               <ShoppingCart className="w-4 h-4" />
               Create {bySupplier.length} draft PO{bySupplier.length === 1 ? "" : "s"}

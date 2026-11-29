@@ -46,6 +46,7 @@ import {
   Printer,
   User,
   Calendar,
+  ShieldCheck,
 } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { apiRequest } from "@/lib/queryClient";
@@ -128,7 +129,7 @@ const PO_STATUS_STYLES: Record<string, string> = {
 import { ProcurementOverview } from "@/components/procurement/procurement-overview";
 
 export default function ProjectPurchaseOrders() {
-  const { t } = useTranslation(["procurement", "common"]);
+  const { t, i18n } = useTranslation(["procurement", "common"]);
   const { projectId } = useParams();
   const [location, navigate] = useLocation();
   const [searchQuery, setSearchQuery] = useState("");
@@ -160,6 +161,22 @@ export default function ProjectPurchaseOrders() {
     queryKey: ["/api/materials", { projectId }],
     enabled: !!projectId,
   });
+
+  const { data: workflowPerms } = useQuery<
+    Record<string, { allowed: boolean; hasConfig: boolean; assignedMembers: { id: string; name: string }[] }>
+  >({
+    queryKey: ["/api/projects", projectId, "workflow-permissions"],
+    enabled: !!projectId,
+  });
+
+  const canCreateRfq = !workflowPerms?.rfq_create?.hasConfig || workflowPerms.rfq_create.allowed;
+  const rfqCreators = workflowPerms?.rfq_create?.assignedMembers?.map((m) => m.name).join("، ");
+
+  const canSubmitQuote = !workflowPerms?.quote_submit?.hasConfig || workflowPerms.quote_submit.allowed;
+  const quoteSubmitters = workflowPerms?.quote_submit?.assignedMembers?.map((m) => m.name).join("، ");
+
+  const canDraftPo = !workflowPerms?.po_draft?.hasConfig || workflowPerms.po_draft.allowed;
+  const poDrafters = workflowPerms?.po_draft?.assignedMembers?.map((m) => m.name).join("، ");
 
   const filteredSuppliers = useMemo(() => {
     if (!searchQuery) return suppliers;
@@ -334,7 +351,17 @@ export default function ProjectPurchaseOrders() {
           </Badge>
         </div>
 
-        <div className="flex items-center gap-3 shrink-0 z-10">
+        <div className="flex items-center gap-2 lg:gap-3 shrink-0 z-10">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => navigate(`/projects/${projectId}/workflow?tab=purchase_orders`)}
+            className="shadow-xs rounded-full font-bold text-xs px-3.5 lg:px-4 h-9 lg:h-11 border-primary/20 hover:border-primary/50 text-primary gap-1.5 transition-all"
+            title={i18n.language === "ar" ? "مركز تحكم مسارات العمل والتفويض" : "Workflow Control Center"}
+          >
+            <ShieldCheck className="w-4 h-4 text-primary" />
+            <span className="hidden sm:inline">{i18n.language === "ar" ? "سير العمل" : "Workflow"}</span>
+          </Button>
           {activeTab === "suppliers" && (
             <Button 
               onClick={handleAddSupplier} 
@@ -347,7 +374,9 @@ export default function ProjectPurchaseOrders() {
           {activeTab === "rfqs" && (
             <Button 
               onClick={() => navigate(`/projects/${projectId}/rfqs/new`)} 
-              className="shadow-lg rounded-full font-black text-[10px] uppercase tracking-widest px-6 h-9 lg:h-11 bg-primary hover:bg-primary/90 text-primary-foreground transition-all active:scale-95"
+              disabled={!canCreateRfq}
+              title={!canCreateRfq ? `إنشاء طلب عرض السعر مخصص للأعضاء: ${rfqCreators || "أعضاء محددين"}` : undefined}
+              className="shadow-lg rounded-full font-black text-[10px] uppercase tracking-widest px-6 h-9 lg:h-11 bg-primary hover:bg-primary/90 text-primary-foreground transition-all active:scale-95 disabled:opacity-50"
             >
               <Plus className="w-4 h-4 me-2" />
               {t("orders.actions.new_rfq")}
@@ -360,7 +389,9 @@ export default function ProjectPurchaseOrders() {
                 setSelectedSupplierForQuote(undefined);
                 setQuotationFormOpen(true);
               }} 
-              className="shadow-lg rounded-full font-black text-[10px] uppercase tracking-widest px-6 h-9 lg:h-11 bg-amber-600 hover:bg-amber-700 text-white transition-all active:scale-95"
+              disabled={!canSubmitQuote}
+              title={!canSubmitQuote ? `تسجيل عروض الأسعار مخصص للأعضاء: ${quoteSubmitters || "أعضاء محددين"}` : undefined}
+              className="shadow-lg rounded-full font-black text-[10px] uppercase tracking-widest px-6 h-9 lg:h-11 bg-amber-600 hover:bg-amber-700 text-white transition-all active:scale-95 disabled:opacity-50"
             >
               <Plus className="w-4 h-4 me-2" />
               {t("orders.actions.add_quote")}
@@ -369,7 +400,9 @@ export default function ProjectPurchaseOrders() {
           {activeTab === "purchase_orders" && (
             <Button 
               onClick={() => navigate(`/projects/${projectId}/purchase-orders/new`)} 
-              className="shadow-lg rounded-full font-black text-[10px] uppercase tracking-widest px-6 h-9 lg:h-11 bg-primary hover:bg-primary/90 text-primary-foreground transition-all active:scale-95"
+              disabled={!canDraftPo}
+              title={!canDraftPo ? `إنشاء مسودة أمر الشراء مخصص للأعضاء: ${poDrafters || "أعضاء محددين"}` : undefined}
+              className="shadow-lg rounded-full font-black text-[10px] uppercase tracking-widest px-6 h-9 lg:h-11 bg-primary hover:bg-primary/90 text-primary-foreground transition-all active:scale-95 disabled:opacity-50"
             >
               <Plus className="w-4 h-4 me-2" />
               {t("orders.actions.new_po")}
@@ -616,7 +649,8 @@ export default function ProjectPurchaseOrders() {
                                 <Button
                                   variant="ghost"
                                   size="sm"
-                                  title={t("orders.rfq_tab.add_quote_title")}
+                                  disabled={!canSubmitQuote}
+                                  title={!canSubmitQuote ? `تسجيل عروض الأسعار مخصص للأعضاء: ${quoteSubmitters || "أعضاء محددين"}` : t("orders.rfq_tab.add_quote_title")}
                                   onClick={() => {
                                     setSelectedRfqForQuote(rfq.id);
                                     setSelectedSupplierForQuote(undefined);

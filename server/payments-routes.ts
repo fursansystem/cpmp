@@ -53,6 +53,10 @@ import {
   resolveStageAccess,
   type SubcontractorWorkflowStageKey,
 } from "@shared/subcontractor-workflow";
+import {
+  type PaymentsWorkflowStageKey,
+  type ProjectPaymentsPermissions,
+} from "@shared/payments-workflow";
 import { ProjectPermissions, type PermissionUser } from "@shared/permissions";
 import {
   computeSubCert,
@@ -357,11 +361,16 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       value TEXT NOT NULL,
       updated_by VARCHAR REFERENCES users(id) ON DELETE SET NULL,
       updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-    );
-    INSERT INTO system_settings (key, value) VALUES ('vat_percent', '15') ON CONFLICT (key) DO NOTHING;
-  `).catch((err) => {
-    console.error("[Payments] Could not ensure system_settings table:", err?.message);
-  });
+    )
+  `)
+    .then(() =>
+      db.execute(
+        sql`INSERT INTO system_settings (key, value) VALUES ('vat_percent', '15') ON CONFLICT (key) DO NOTHING`
+      )
+    )
+    .catch((err) => {
+      console.error("[Payments] Could not ensure system_settings table:", err?.message);
+    });
   db.execute(sql`ALTER TABLE project_subcontractors ADD COLUMN IF NOT EXISTS work_location_ids TEXT[] NOT NULL DEFAULT '{}'::text[];`).catch((err) => {
     console.error("[Payments] Could not ensure work_location_ids column:", err?.message);
   });
@@ -605,6 +614,14 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     return Boolean(project?.consultantId && ctx.cu.orgId && project.consultantId === ctx.cu.orgId);
   };
 
+  const canRequestTransfer = (ctx: Ctx, project: Project): boolean => {
+    if (ctx.cu.user.role === "super_admin") return true;
+    const org = ctx.cu.orgId;
+    if (!org) return false;
+    const isConsultantOnly = project.consultantId === org && project.organizationId !== org && project.contractorId !== org;
+    return !isConsultantOnly;
+  };
+
   const checkSubWorkflow = async (
     ctx: Ctx,
     projectId: string,
@@ -633,11 +650,78 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     return access;
   };
 
+  const checkPayWorkflow = async (
+    ctx: Ctx,
+    projectId: string,
+    stage: PaymentsWorkflowStageKey,
+    fallbackAllowed: boolean,
+  ) => {
+    const wfPerms = await storage.getProjectWorkflowPermissions(ctx.cu.user.id, projectId);
+    return resolveStageAccess(wfPerms[stage], fallbackAllowed, ctx.cu.user.role === "super_admin");
+  };
+
+  const requirePayWorkflow = async (
+    ctx: Ctx,
+    projectId: string,
+    stage: PaymentsWorkflowStageKey,
+    fallbackAllowed: boolean,
+    defaultError: string,
+  ) => {
+    const access = await checkPayWorkflow(ctx, projectId, stage, fallbackAllowed);
+    if (!access.allowed) {
+      if (access.viaDelegation) {
+        const names = access.assignedNames.join(", ");
+        fail(403, `This action is restricted by Workflow Control to: ${names || "No members assigned"}`);
+      }
+      fail(403, defaultError);
+    }
+    return access;
+  };
+
+  const computeProjectsPayPerms = async (
+    ctx: Ctx,
+    projectList: Project[],
+  ): Promise<Map<string, ProjectPaymentsPermissions>> => {
+    const result = new Map<string, ProjectPaymentsPermissions>();
+    if (projectList.length === 0) return result;
+    const isSuper = ctx.cu.user.role === "super_admin";
+    const permsByProject = await storage.getProjectsWorkflowPermissions(
+      ctx.cu.user.id,
+      projectList.map((p) => p.id),
+    );
+    for (const p of projectList) {
+      const m = permsByProject[p.id] ?? {};
+      const defaultIsAcc = ctx.perms.isAccounting;
+      const defaultCanApp = ctx.perms.canApprove;
+      const defaultCanReq = canRequestTransfer(ctx, p);
+      const isConsult = isProjectConsultant(ctx, p.id);
+      const orderDraft = resolveStageAccess(m.pay_order_draft, defaultIsAcc, isSuper).allowed;
+      const subCertPayment = m.sub_cert_payment?.hasConfig
+        ? resolveStageAccess(m.sub_cert_payment, defaultIsAcc, isSuper).allowed
+        : orderDraft;
+      result.set(p.id, {
+        billRequest: resolveStageAccess(m.pay_bill_request, defaultIsAcc, isSuper).allowed,
+        billSubmit: resolveStageAccess(m.pay_bill_submit, true, isSuper).allowed,
+        billReceive: resolveStageAccess(m.pay_bill_receive, defaultIsAcc, isSuper).allowed,
+        transferRequest: resolveStageAccess(m.pay_transfer_request, defaultCanReq, isSuper).allowed,
+        orderDraft,
+        orderApprove: resolveStageAccess(m.pay_order_approve, defaultCanApp, isSuper).allowed,
+        orderPay: m.pay_order_pay?.hasConfig
+          ? resolveStageAccess(m.pay_order_pay, defaultIsAcc, isSuper).allowed
+          : defaultIsAcc,
+        subCertPrepare: resolveStageAccess(m.sub_cert_prepare, !isConsult, isSuper).allowed,
+        subCertApprove: resolveStageAccess(m.sub_cert_approve, defaultCanApp, isSuper).allowed,
+        subCertPayment,
+      });
+    }
+    return result;
+  };
+
   const notifyWorkflowStage = (
     ctx: Ctx,
     projectId: string,
-    stage: SubcontractorWorkflowStageKey,
-    fallbackAudience: "approvers" | "accounting",
+    stage: SubcontractorWorkflowStageKey | PaymentsWorkflowStageKey,
+    fallbackAudience: "approvers" | "accounting" | (string | null | undefined)[] | null,
     title: string,
     message: string,
     tab: string,
@@ -654,7 +738,9 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       } catch (err) {
         console.error("[Payments] workflow stage notification lookup failed:", err);
       }
-      notify(ctx, projectId, fallbackAudience, title, message, tab, focusId, typeOverride ?? "approval");
+      if (fallbackAudience) {
+        notify(ctx, projectId, fallbackAudience, title, message, tab, focusId, typeOverride ?? "approval");
+      }
     })();
   };
 
@@ -886,13 +972,24 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
 
   // ---- Who am I / what can I do ----
   app.get(`${base}/context`, route(async (_req, res, ctx) => {
-    const vatPercent = await getSystemVatPercent();
+    const [vatPercent, wfMap] = await Promise.all([
+      getSystemVatPercent(),
+      computeProjectsPayPerms(ctx, ctx.projects),
+    ]);
     res.json({
       perms: ctx.perms,
       vatPercent,
-      // canRequest: may this person ask for a transfer on that project (everyone but the consultant's team)
+      // canRequest: may this person ask for a transfer on that project (honors Workflow Control delegation)
       projects: ctx.projects
-        .map((p) => ({ id: p.id, name: p.name, canRequest: canRequestTransfer(ctx, p) }))
+        .map((p) => {
+          const wf = wfMap.get(p.id);
+          return {
+            id: p.id,
+            name: p.name,
+            canRequest: wf ? wf.transferRequest : canRequestTransfer(ctx, p),
+            wf,
+          };
+        })
         .sort((a, b) => a.name.localeCompare(b.name)),
     });
   }));
@@ -901,13 +998,15 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
   // `projectIds` (comma-separated) narrows it to those projects, for the home page's filters.
   app.get(`${base}/inbox`, route(async (req, res, ctx) => {
     const wanted = typeof req.query.projectIds === "string" ? new Set(req.query.projectIds.split(",").filter(Boolean)) : null;
-    const ids = Array.from(ctx.projectIds).filter((id) => !wanted || wanted.has(id));
+    const scopedProjects = ctx.projects.filter((p) => !wanted || wanted.has(p.id));
+    const ids = scopedProjects.map((p) => p.id);
     const items: { key: string; label: string; count: number; tab: string; ids: string[]; projectId: string | null }[] = [];
     if (ids.length === 0) return res.json({ items });
     const me = ctx.cu.user.id;
     // Whoever prepared something does not decide on it (a super admin is the escape hatch)
     const decides = (createdBy: string | null) => ctx.cu.user.role === "super_admin" || createdBy !== me;
-    const [orders, certs, chargebacks, fines, bills] = await Promise.all([
+    const [wfMap, orders, certs, chargebacks, fines, bills] = await Promise.all([
+      computeProjectsPayPerms(ctx, scopedProjects),
       db.select().from(paymentOrders).where(inArray(paymentOrders.projectId, ids)),
       db.select().from(paymentSubcontractorCertificates).where(inArray(paymentSubcontractorCertificates.projectId, ids)),
       db.select().from(paymentChargebacks).where(inArray(paymentChargebacks.projectId, ids)),
@@ -921,20 +1020,21 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       items.push({ key, label, count: rows.length, tab, ids: rows.map((r) => r.id), projectId: projects.size === 1 ? rows[0].projectId : null });
     };
 
+    const wfOf = (pid: string) => wfMap.get(pid);
+    const liveOrderForCert = (certId: string) => orders.some((o) => o.subcontractorCertificateId === certId && isStandingIpcOrderStatus(o.status));
+
+    add("orders_approve", orders.filter((o) => o.status === "pending_approval" && decides(o.createdBy) && Boolean(wfOf(o.projectId)?.orderApprove)), "orders");
+    add("requests_approve", orders.filter((o) => o.status === "requested" && decides(o.createdBy) && Boolean(wfOf(o.projectId)?.orderApprove)), "orders");
+    add("certs_approve", certs.filter((c) => c.status === "submitted" && decides(c.createdBy) && Boolean(wfOf(c.projectId)?.subCertApprove)), "subcontractors");
     if (ctx.perms.canApprove) {
-      add("orders_approve", orders.filter((o) => o.status === "pending_approval" && decides(o.createdBy)), "orders");
-      add("requests_approve", orders.filter((o) => o.status === "requested" && decides(o.createdBy)), "orders");
-      add("certs_approve", certs.filter((c) => c.status === "submitted" && decides(c.createdBy)), "subcontractors");
       add("chargebacks_approve", chargebacks.filter((c) => c.status === "proposed" && decides(c.createdBy)), "subcontractors");
       add("waivers_approve", fines.filter((f) => f.status === "waiver_requested" && decides(f.waiverRequestedBy)), "fines");
     }
-    if (ctx.perms.isAccounting) {
-      const liveOrderForCert = (certId: string) => orders.some((o) => o.subcontractorCertificateId === certId && isStandingIpcOrderStatus(o.status));
-      add("requests_accept", orders.filter((o) => o.status === "request_approved"), "orders");
-      add("bills_receive", bills.filter((b) => b.status === "submitted"), "bills");
-      add("orders_pay", orders.filter((o) => o.status === "approved"), "orders");
-      add("certs_order", certs.filter((c) => c.status === "approved" && !liveOrderForCert(c.id)), "subcontractors");
-    }
+    add("requests_accept", orders.filter((o) => o.status === "request_approved" && Boolean(wfOf(o.projectId)?.orderDraft)), "orders");
+    add("bills_receive", bills.filter((b) => b.status === "submitted" && Boolean(wfOf(b.projectId)?.billReceive)), "bills");
+    add("orders_pay", orders.filter((o) => o.status === "approved" && Boolean(wfOf(o.projectId)?.orderPay)), "orders");
+    add("certs_order", certs.filter((c) => c.status === "approved" && !liveOrderForCert(c.id) && Boolean(wfOf(c.projectId)?.subCertPayment)), "subcontractors");
+
     // Anything sent back to the person who prepared it
     add("returned_orders", orders.filter((o) => o.status === "rejected" && o.createdBy === me), "orders");
     add("returned_certs", certs.filter((c) => c.status === "rejected" && c.createdBy === me), "subcontractors");
@@ -1056,10 +1156,17 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       db.select().from(subcontractorContracts).where(inArray(subcontractorContracts.projectId, ids)).orderBy(desc(subcontractorContracts.createdAt)).catch(() => []),
     ]);
     // A project manager decides on what has been sent to them. Drafts are still being prepared, so they stay with their
-    // authors (and accounting); a certificate the manager prepared themselves remains visible to them.
+    // authors (and accounting / delegated order drafters); a certificate the manager prepared themselves remains visible to them.
     const approverOnly = ctx.perms.canApprove && !ctx.perms.isAccounting && !["super_admin", "org_admin", "developer_admin"].includes(ctx.cu.user.role);
-    const orders = approverOnly ? allOrders.filter((o) => o.status !== "draft") : allOrders;
-    const subCerts = approverOnly ? allSubCerts.filter((c) => c.status !== "draft" || c.createdBy === ctx.cu.user.id) : allSubCerts;
+    const overviewWfMap = approverOnly
+      ? await computeProjectsPayPerms(ctx, ctx.projects.filter((p) => ids.includes(p.id)))
+      : null;
+    const orders = approverOnly
+      ? allOrders.filter((o) => o.status !== "draft" || o.createdBy === ctx.cu.user.id || Boolean(overviewWfMap?.get(o.projectId)?.orderDraft))
+      : allOrders;
+    const subCerts = approverOnly
+      ? allSubCerts.filter((c) => c.status !== "draft" || c.createdBy === ctx.cu.user.id || Boolean(overviewWfMap?.get(c.projectId)?.subCertPrepare))
+      : allSubCerts;
     const invoiceRows = bills.length
       ? await db.select().from(paymentInvoices).where(inArray(paymentInvoices.billRequestId, bills.map((b) => b.id))).orderBy(paymentInvoices.createdAt)
       : [];
@@ -1165,9 +1272,15 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
   };
 
   app.post(`${base}/bill-requests`, route(async (req, res, ctx) => {
-    requireAccounting(ctx);
     const data = billRequestSchema.parse(req.body);
     requireProject(ctx, data.projectId);
+    await requirePayWorkflow(
+      ctx,
+      data.projectId,
+      "pay_bill_request",
+      ctx.perms.isAccounting,
+      "This action is for the accounting department or delegated bill requester",
+    );
 
     // The supplier a person picked wins; otherwise the purchase order's supplier
     let supplierId: string | null = null;
@@ -1206,6 +1319,17 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       return row;
     });
     await log(data.projectId, "bill_request", created.id, "created", ctx.cu.user.id, { to: "requested" });
+    notifyWorkflowStage(
+      ctx,
+      data.projectId,
+      "pay_bill_submit",
+      null,
+      translate("notifications", "payments.originals_required"),
+      `${created.requestNo} · ${created.payeeName}`,
+      "bills",
+      created.id,
+      "approval",
+    );
     broadcast(data.projectId, ctx);
     res.status(201).json(created);
   }));
@@ -1214,15 +1338,31 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
   // The project side lists the invoices while it is gathering the originals; once accounting has
   // confirmed receipt the list is frozen, because a payment order is raised against it.
   const invoicesEditable = (status: string) => ["requested", "returned", "submitted"].includes(status);
-  // Once submitted, the list is under accounting's review: only accounting may still change it
-  const requireInvoiceEditor = (ctx: Ctx, status: string) => {
-    if (status === "submitted" && !ctx.perms.isAccounting) fail(403, "This request has been submitted; only accounting can change its invoices");
+  // Once submitted, the list is under accounting's review: only delegated bill receivers / accounting may still change it
+  const requireInvoiceEditor = async (ctx: Ctx, projectId: string, status: string) => {
+    if (status === "submitted") {
+      await requirePayWorkflow(
+        ctx,
+        projectId,
+        "pay_bill_receive",
+        ctx.perms.isAccounting,
+        "This request has been submitted; only accounting can change its invoices",
+      );
+    } else {
+      await requirePayWorkflow(
+        ctx,
+        projectId,
+        "pay_bill_submit",
+        true,
+        "You do not have permission to edit invoices on this request",
+      );
+    }
   };
 
   app.post(`${base}/bill-requests/:id/invoices`, route(async (req, res, ctx) => {
     const bill = await loadBill(ctx, req.params.id);
     if (!invoicesEditable(bill.status)) return fail(409, "Invoices can no longer be added to this request");
-    requireInvoiceEditor(ctx, bill.status);
+    await requireInvoiceEditor(ctx, bill.projectId, bill.status);
     const data = invoiceSchema.parse(req.body);
 
     // The same invoice must not be paid twice: refuse it if this payee already has it on another live request
@@ -1258,8 +1398,9 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     if (!invoice || !ctx.projectIds.has(invoice.projectId)) return fail(404, "Invoice not found");
     const bill = await loadBill(ctx, invoice.billRequestId);
     if (!invoicesEditable(bill.status)) return fail(409, "Invoices can no longer be removed from this request");
-    requireInvoiceEditor(ctx, bill.status);
-    if (invoice.createdBy !== ctx.cu.user.id && !ctx.perms.isAccounting) return fail(403, "You can only remove invoices you added");
+    await requireInvoiceEditor(ctx, bill.projectId, bill.status);
+    const canReceiveBill = (await checkPayWorkflow(ctx, bill.projectId, "pay_bill_receive", ctx.perms.isAccounting)).allowed;
+    if (invoice.createdBy !== ctx.cu.user.id && !canReceiveBill) return fail(403, "You can only remove invoices you added");
     if ((await chargedOnInvoice(invoice.id)) > 0) return fail(409, "Part of this invoice is charged to a subcontractor; cancel the charge-back first");
     await db.delete(paymentInvoices).where(eq(paymentInvoices.id, invoice.id));
     await log(bill.projectId, "bill_request", bill.id, "invoice_removed", ctx.cu.user.id, { note: invoice.invoiceNo });
@@ -1276,6 +1417,13 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
 
     switch (action) {
       case "submit": {
+        await requirePayWorkflow(
+          ctx,
+          bill.projectId,
+          "pay_bill_submit",
+          true,
+          "You do not have permission to submit original invoices",
+        );
         if (!["requested", "returned"].includes(from)) return fail(409, "This request is not waiting for bills");
         const [{ count }] = await db
           .select({ count: sql<number>`count(*)` })
@@ -1291,18 +1439,40 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
         break;
       }
       case "receive":
-        requireAccounting(ctx);
+        await requirePayWorkflow(
+          ctx,
+          bill.projectId,
+          "pay_bill_receive",
+          ctx.perms.isAccounting,
+          "This action is for the accounting department or delegated bill receiver",
+        );
         if (from !== "submitted") return fail(409, "Only submitted bills can be confirmed as received");
         patch = { status: "received", receivedBy: ctx.cu.user.id, receivedAt: now };
         break;
       case "return":
-        requireAccounting(ctx);
+        await requirePayWorkflow(
+          ctx,
+          bill.projectId,
+          "pay_bill_receive",
+          ctx.perms.isAccounting,
+          "This action is for the accounting department or delegated bill receiver",
+        );
         if (from !== "submitted") return fail(409, "Only submitted bills can be returned");
         if (!note) return fail(400, "Say what must be corrected");
         patch = { status: "returned" };
         break;
       case "cancel": {
-        requireAccounting(ctx);
+        const [reqAccess, recAccess] = await Promise.all([
+          checkPayWorkflow(ctx, bill.projectId, "pay_bill_request", ctx.perms.isAccounting),
+          checkPayWorkflow(ctx, bill.projectId, "pay_bill_receive", ctx.perms.isAccounting),
+        ]);
+        if (!reqAccess.allowed && !recAccess.allowed) {
+          if (reqAccess.viaDelegation) {
+            const names = reqAccess.assignedNames.join(", ");
+            fail(403, `This action is restricted by Workflow Control to: ${names || "No members assigned"}`);
+          }
+          fail(403, "This action is for the accounting department or delegated bill requester");
+        }
         if (["received", "cancelled"].includes(from)) return fail(409, "This request can no longer be cancelled");
         patch = { status: "cancelled" };
         break;
@@ -1310,9 +1480,14 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     }
     await db.update(paymentBillRequests).set({ ...patch, updatedAt: now }).where(eq(paymentBillRequests.id, bill.id));
     await log(bill.projectId, "bill_request", bill.id, action, ctx.cu.user.id, { from, to: patch.status as string, note });
-    if (action === "submit") notify(ctx, bill.projectId, "accounting", translate("notifications", "payments.bills_review"), `${bill.payeeName} · ${bill.requestNo}`, "bills", bill.id, "approval");
+    if (action === "submit") {
+      notifyWorkflowStage(ctx, bill.projectId, "pay_bill_receive", "accounting", translate("notifications", "payments.bills_review"), `${bill.payeeName} · ${bill.requestNo}`, "bills", bill.id, "approval");
+    }
     if (action === "receive") notify(ctx, bill.projectId, [bill.submittedBy], translate("notifications", "payments.bills_received"), `${bill.payeeName} · ${bill.requestNo}`, "bills", bill.id, "success");
-    if (action === "return") notify(ctx, bill.projectId, [bill.requestedBy], translate("notifications", "payments.bills_returned"), `${bill.payeeName} · ${bill.requestNo}${note ? ` — ${note}` : ""}`, "bills", bill.id, "warning");
+    if (action === "return") {
+      notify(ctx, bill.projectId, [bill.submittedBy, bill.requestedBy], translate("notifications", "payments.bills_returned"), `${bill.payeeName} · ${bill.requestNo}${note ? ` — ${note}` : ""}`, "bills", bill.id, "warning");
+      notifyWorkflowStage(ctx, bill.projectId, "pay_bill_submit", null, translate("notifications", "payments.bills_returned"), `${bill.payeeName} · ${bill.requestNo}${note ? ` — ${note}` : ""}`, "bills", bill.id, "warning");
+    }
     broadcast(bill.projectId, ctx);
     res.json({ ok: true, status: patch.status });
   }));
@@ -1441,15 +1616,32 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     const data = orderSchema.parse(req.body);
     requireProject(ctx, data.projectId);
     if (data.subcontractorCertificateId) {
-      await requireSubWorkflow(
+      const wfPerms = await storage.getProjectWorkflowPermissions(ctx.cu.user.id, data.projectId);
+      if (wfPerms.sub_cert_payment?.hasConfig) {
+        await requireSubWorkflow(
+          ctx,
+          data.projectId,
+          "sub_cert_payment",
+          ctx.perms.isAccounting,
+          "This action is for the accounting department or delegated payment issuer",
+        );
+      } else {
+        await requirePayWorkflow(
+          ctx,
+          data.projectId,
+          "pay_order_draft",
+          ctx.perms.isAccounting,
+          "This action is for the accounting department or delegated payment order drafter",
+        );
+      }
+    } else {
+      await requirePayWorkflow(
         ctx,
         data.projectId,
-        "sub_cert_payment",
+        "pay_order_draft",
         ctx.perms.isAccounting,
-        "This action is for the accounting department or delegated payment issuer",
+        "This action is for the accounting department or delegated payment order drafter",
       );
-    } else {
-      requireAccounting(ctx);
     }
 
     const sources = [data.billRequestId, data.fineId, data.permitTransactionId, data.subcontractorCertificateId].filter(Boolean);
@@ -1538,20 +1730,18 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
 
   // ---- Transfer requests from the project side ----
   // Anyone on the project (the owner's and the contractor's people, not the consultant's) can ask for a
-  // transfer. The request waits for a project manager first, then for accounting, and only then becomes a
-  // draft payment order that follows the ordinary approval and payment steps.
-  const canRequestTransfer = (ctx: Ctx, project: Project): boolean => {
-    if (ctx.cu.user.role === "super_admin") return true;
-    const org = ctx.cu.orgId;
-    if (!org) return false;
-    const isConsultantOnly = project.consultantId === org && project.organizationId !== org && project.contractorId !== org;
-    return !isConsultantOnly;
-  };
-
+  // transfer (or delegated members via Workflow Control). The request waits for approval first, then for accounting/drafters,
+  // and only then becomes a draft payment order that follows the ordinary approval and payment steps.
   app.post(`${base}/orders/request`, route(async (req, res, ctx) => {
     const data = transferRequestSchema.parse(req.body);
     const project = requireProject(ctx, data.projectId);
-    if (!canRequestTransfer(ctx, project)) return fail(403, "The consultant's team cannot request transfers");
+    await requirePayWorkflow(
+      ctx,
+      data.projectId,
+      "pay_transfer_request",
+      canRequestTransfer(ctx, project),
+      "The consultant's team cannot request transfers",
+    );
 
     let supplierId = data.supplierId;
     if (supplierId) {
@@ -1578,8 +1768,9 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       if (!cnt) return fail(400, "Subcontractor contract does not belong to this project");
     }
 
-    // A project manager's own request has already had a manager's eyes on it
-    const status = ctx.perms.canApprove ? "request_approved" : "requested";
+    // A delegated approver's / project manager's own request has already had an approver's eyes on it
+    const canApproveOrder = (await checkPayWorkflow(ctx, data.projectId, "pay_order_approve", ctx.perms.canApprove)).allowed;
+    const status = canApproveOrder ? "request_approved" : "requested";
     const buildRequestValues = (seq: number, subCert: typeof paymentSubcontractorCertificates.$inferSelect | null) => ({
       projectId: data.projectId,
       seq,
@@ -1618,14 +1809,24 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
         });
     await log(data.projectId, "payment_order", created.id, "requested", ctx.cu.user.id, { to: status, note: data.reason });
     void permitsService.afterOrderEvent(created, "requested", ctx.cu.user.id);
-    notify(ctx, data.projectId, status === "requested" ? "approvers" : "accounting", status === "requested" ? "طلب تحويل بانتظار اعتمادك" : "طلب تحويل بانتظار المحاسبة", `${data.payeeName} · ${amountText(data.amount)} · ${created.orderNo}`, "orders", created.id);
+    if (status === "requested") {
+      notifyWorkflowStage(ctx, data.projectId, "pay_order_approve", "approvers", "طلب تحويل بانتظار اعتمادك", `${data.payeeName} · ${amountText(data.amount)} · ${created.orderNo}`, "orders", created.id);
+    } else {
+      notifyWorkflowStage(ctx, data.projectId, "pay_order_draft", "accounting", "طلب تحويل بانتظار المحاسبة", `${data.payeeName} · ${amountText(data.amount)} · ${created.orderNo}`, "orders", created.id);
+    }
     broadcast(data.projectId, ctx);
     res.status(201).json(created);
   }));
 
   app.patch(`${base}/orders/:id`, route(async (req, res, ctx) => {
-    requireAccounting(ctx);
     const order = await loadOrder(ctx, req.params.id);
+    await requirePayWorkflow(
+      ctx,
+      order.projectId,
+      "pay_order_draft",
+      ctx.perms.isAccounting,
+      "This action is for the accounting department or delegated payment order drafter",
+    );
     // accounting may also correct a request the project manager has approved, before accepting it
     if (!["draft", "rejected", "request_approved"].includes(order.status)) return fail(409, "Only a draft, rejected or approved-request order can be edited");
     const data = orderUpdateSchema.parse(req.body);
@@ -1658,23 +1859,51 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     let patch: Partial<typeof paymentOrders.$inferInsert>;
 
     switch (input.action) {
-      // ---- A project member's transfer request: project manager, then accounting ----
+      // ---- A project member's transfer request: project manager / approver, then accounting / drafter ----
       case "approve_request":
-        if (!ctx.perms.canApprove) return fail(403, "Only a project manager or administrator can approve a transfer request");
+        await requirePayWorkflow(
+          ctx,
+          order.projectId,
+          "pay_order_approve",
+          ctx.perms.canApprove,
+          "Only a project manager or administrator can approve a transfer request",
+        );
         if (from !== "requested") return fail(409, "This request is not waiting for the project manager");
         if (order.createdBy === ctx.cu.user.id && ctx.cu.user.role !== "super_admin") return fail(403, "You cannot approve a request you made");
         patch = { status: "request_approved" };
         break;
       case "decline_request":
-        // the project manager declines at their step, accounting at theirs
-        if (from === "requested" ? !ctx.perms.canApprove : !ctx.perms.isAccounting || from !== "request_approved") {
-          return fail(from === "requested" || from === "request_approved" ? 403 : 409, "You cannot decline this request now");
+        // the project manager / approver declines at their step, accounting / drafter at theirs
+        if (from === "requested") {
+          await requirePayWorkflow(
+            ctx,
+            order.projectId,
+            "pay_order_approve",
+            ctx.perms.canApprove,
+            "You cannot decline this request now",
+          );
+        } else if (from === "request_approved") {
+          await requirePayWorkflow(
+            ctx,
+            order.projectId,
+            "pay_order_draft",
+            ctx.perms.isAccounting,
+            "You cannot decline this request now",
+          );
+        } else {
+          return fail(409, "You cannot decline this request now");
         }
         if (!input.note) return fail(400, "Give a reason for declining the request");
         patch = { status: "cancelled", rejectReason: input.note };
         break;
       case "accept_request":
-        requireAccounting(ctx);
+        await requirePayWorkflow(
+          ctx,
+          order.projectId,
+          "pay_order_draft",
+          ctx.perms.isAccounting,
+          "This action is for the accounting department or delegated payment order drafter",
+        );
         if (from !== "request_approved") return fail(409, "The project manager has not approved this request yet");
         // From here it is an ordinary draft order. Whoever asked stays its creator, so they cannot approve it later.
         patch = { status: "draft" };
@@ -1686,7 +1915,13 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
         patch = { status: "cancelled" };
         break;
       case "submit": {
-        requireAccounting(ctx);
+        await requirePayWorkflow(
+          ctx,
+          order.projectId,
+          "pay_order_draft",
+          ctx.perms.isAccounting,
+          "This action is for the accounting department or delegated payment order drafter",
+        );
         if (!["draft", "rejected"].includes(from)) return fail(409, "Only a draft or rejected order can be submitted");
         if (order.billRequestId) {
           const [bill] = await db.select().from(paymentBillRequests).where(eq(paymentBillRequests.id, order.billRequestId));
@@ -1696,7 +1931,13 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
         break;
       }
       case "approve": {
-        if (!ctx.perms.canApprove) return fail(403, "Only a project manager or administrator can approve payment orders");
+        await requirePayWorkflow(
+          ctx,
+          order.projectId,
+          "pay_order_approve",
+          ctx.perms.canApprove,
+          "Only a project manager or administrator can approve payment orders",
+        );
         if (from !== "pending_approval") return fail(409, "This order is not waiting for approval");
         // Whoever raised an order does not approve it (a super admin is the escape hatch)
         if (order.createdBy === ctx.cu.user.id && ctx.cu.user.role !== "super_admin") {
@@ -1706,14 +1947,39 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
         break;
       }
       case "reject": {
-        if (!ctx.perms.canApprove) return fail(403, "Only a project manager or administrator can reject payment orders");
+        await requirePayWorkflow(
+          ctx,
+          order.projectId,
+          "pay_order_approve",
+          ctx.perms.canApprove,
+          "Only a project manager or administrator can reject payment orders",
+        );
         if (from !== "pending_approval") return fail(409, "This order is not waiting for approval");
         if (!input.note) return fail(400, "Give a reason for the rejection");
         patch = { status: "rejected", rejectReason: input.note };
         break;
       }
       case "pay": {
-        requireAccounting(ctx);
+        const wfPerms = await storage.getProjectWorkflowPermissions(ctx.cu.user.id, order.projectId);
+        if (wfPerms.pay_order_pay?.hasConfig) {
+          await requirePayWorkflow(
+            ctx,
+            order.projectId,
+            "pay_order_pay",
+            ctx.perms.isAccounting,
+            "This action is for the accounting department or delegated payer",
+          );
+        } else if (order.subcontractorCertificateId && wfPerms.sub_cert_payment?.hasConfig) {
+          await requireSubWorkflow(
+            ctx,
+            order.projectId,
+            "sub_cert_payment",
+            ctx.perms.isAccounting,
+            "This action is for the accounting department or delegated payment issuer",
+          );
+        } else {
+          requireAccounting(ctx);
+        }
         if (from !== "approved") return fail(409, "Only an approved order can be paid");
         if (!input.paymentMethod) return fail(400, "Choose the payment method");
         patch = {
@@ -1727,7 +1993,13 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
         break;
       }
       case "cancel": {
-        requireAccounting(ctx);
+        await requirePayWorkflow(
+          ctx,
+          order.projectId,
+          "pay_order_draft",
+          ctx.perms.isAccounting,
+          "This action is for the accounting department or delegated payment order drafter",
+        );
         if (!["draft", "pending_approval", "approved", "rejected"].includes(from)) return fail(409, "This order can no longer be cancelled");
         patch = { status: "cancelled" };
         break;
@@ -1772,17 +2044,18 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     const orderText = `${order.payeeName} · ${amountText(order.amount)} · ${order.orderNo}`;
     switch (input.action) {
       case "approve_request":
-        notify(ctx, order.projectId, "accounting", translate("notifications", "payments.request_pm_approved"), orderText, "orders", order.id, "info");
+        notifyWorkflowStage(ctx, order.projectId, "pay_order_draft", "accounting", translate("notifications", "payments.request_pm_approved"), orderText, "orders", order.id, "info");
         notify(ctx, order.projectId, [order.createdBy], translate("notifications", "payments.request_approved_for_creator"), orderText, "orders", order.id, "success");
         break;
       case "decline_request":
         notify(ctx, order.projectId, [order.createdBy], translate("notifications", "payments.request_rejected"), `${orderText}${input.note ? ` — ${input.note}` : ""}`, "orders", order.id, "warning");
         break;
       case "submit":
-        notify(ctx, order.projectId, "approvers", translate("notifications", "payments.order_awaiting_approval"), orderText, "orders", order.id, "approval");
+        notifyWorkflowStage(ctx, order.projectId, "pay_order_approve", "approvers", translate("notifications", "payments.order_awaiting_approval"), orderText, "orders", order.id, "approval");
         break;
       case "approve":
         notify(ctx, order.projectId, [order.createdBy], translate("notifications", "payments.order_approved"), orderText, "orders", order.id, "success");
+        notifyWorkflowStage(ctx, order.projectId, "pay_order_pay", "accounting", translate("notifications", "payments.order_approved"), orderText, "orders", order.id, "approval");
         break;
       case "pay":
         notifyOrderOwners(ctx, order, translate("notifications", "payments.order_paid"), orderText, "orders", order.id, "success");
@@ -1795,11 +2068,17 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     res.json({ ok: true, status: patch.status });
   }));
 
-  // After a payment has gone out, accounting can ask the project side for the original invoice behind it.
+  // After a payment has gone out, accounting (or delegated bill requester) can ask the project side for the original invoice behind it.
   // That is an ordinary bill request (it appears under أصول الفواتير) that remembers which order it is for.
   app.post(`${base}/orders/:id/request-originals`, route(async (req, res, ctx) => {
-    requireAccounting(ctx);
     const order = await loadOrder(ctx, req.params.id);
+    await requirePayWorkflow(
+      ctx,
+      order.projectId,
+      "pay_bill_request",
+      ctx.perms.isAccounting,
+      "This action is for the accounting department or delegated bill requester",
+    );
     if (order.status !== "paid") return fail(409, "The original invoice can be requested once the order is paid");
     // An order raised from a bill request already went through collecting the originals
     if (order.billRequestId) return fail(409, "The originals for this order were collected before payment");
@@ -1838,6 +2117,7 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     await log(order.projectId, "bill_request", created.id, "created", ctx.cu.user.id, { to: "requested", note: `For payment order ${order.orderNo}` });
     await log(order.projectId, "payment_order", order.id, "originals_requested", ctx.cu.user.id, { note: created.requestNo });
     notifyOrderOwners(ctx, order, translate("notifications", "payments.originals_required"), `${created.requestNo} · ${order.orderNo} · ${order.payeeName}`, "bills", created.id, "approval");
+    notifyWorkflowStage(ctx, order.projectId, "pay_bill_submit", null, translate("notifications", "payments.originals_required"), `${created.requestNo} · ${order.orderNo} · ${order.payeeName}`, "bills", created.id, "approval");
     broadcast(order.projectId, ctx);
     res.status(201).json(created);
   }));
@@ -3473,6 +3753,25 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     if ((type === "bill_request" && ["received", "cancelled"].includes(entity.status)) || (type === "subcontractor_certificate" && ["paid", "cancelled"].includes(entity.status))) {
       return fail(409, "Bills can no longer be added to this request");
     }
+    if (type === "bill_request") {
+      if (entity.status === "submitted") {
+        await requirePayWorkflow(
+          ctx,
+          entity.projectId,
+          "pay_bill_receive",
+          ctx.perms.isAccounting,
+          "This request has been submitted; only accounting can attach files now",
+        );
+      } else {
+        await requirePayWorkflow(
+          ctx,
+          entity.projectId,
+          "pay_bill_submit",
+          true,
+          "You do not have permission to attach files to this bill request",
+        );
+      }
+    }
     const [row] = await db.insert(paymentAttachments).values({
       projectId: entity.projectId,
       entityType: type,
@@ -3491,8 +3790,20 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
   app.delete(`${base}/attachments/:id`, route(async (req, res, ctx) => {
     const [file] = await db.select().from(paymentAttachments).where(eq(paymentAttachments.id, req.params.id));
     if (!file || !ctx.projectIds.has(file.projectId)) return fail(404, "File not found");
-    if (file.uploadedBy !== ctx.cu.user.id && !ctx.perms.isAccounting) return fail(403, "You can only remove files you uploaded");
     const type = file.entityType as PaymentEntityType;
+    if (file.uploadedBy !== ctx.cu.user.id && !ctx.perms.isAccounting) {
+      let delegatedCanRemove = false;
+      if (type === "bill_request") {
+        delegatedCanRemove = (await checkPayWorkflow(ctx, file.projectId, "pay_bill_receive", ctx.perms.isAccounting)).allowed;
+      } else if (type === "payment_order") {
+        const [d, p] = await Promise.all([
+          checkPayWorkflow(ctx, file.projectId, "pay_order_draft", ctx.perms.isAccounting),
+          checkPayWorkflow(ctx, file.projectId, "pay_order_pay", ctx.perms.isAccounting),
+        ]);
+        delegatedCanRemove = d.allowed || p.allowed;
+      }
+      if (!delegatedCanRemove) return fail(403, "You can only remove files you uploaded");
+    }
     const entity = await entityProject(ctx, type, file.entityId);
     if ((type === "bill_request" && ["received", "cancelled"].includes(entity.status)) || (type === "subcontractor_certificate" && ["paid", "cancelled"].includes(entity.status))) {
       return fail(409, "Files can no longer be removed from this request");

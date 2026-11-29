@@ -3931,6 +3931,49 @@ export async function registerRoutes(app: Express): Promise<Server> {
         (m) => isPM(m.position) || isExecOrAdmin(m.position),
         [...contractorMembers, ...developerMembers].filter((m) => isPM(m.position))
       ),
+
+      // 6. المدفوعات والمالية (Payments & Finance Workflow)
+      pay_bill_request: filterOrFallback(
+        [...contractorMembers, ...developerMembers],
+        (m) => isAccountant(m.position),
+        []
+      ),
+      pay_bill_submit: filterOrFallback(
+        [...contractorMembers, ...developerMembers],
+        (m) =>
+          isEngineer(m.position) ||
+          isQSOrTechOffice(m.position) ||
+          isDC(m.position) ||
+          isPM(m.position) ||
+          isStorekeeper(m.position) ||
+          isAccountant(m.position),
+        [...contractorMembers, ...developerMembers]
+      ),
+      pay_bill_receive: filterOrFallback(
+        [...contractorMembers, ...developerMembers],
+        (m) => isAccountant(m.position),
+        []
+      ),
+      pay_transfer_request: filterOrFallback(
+        [...contractorMembers, ...developerMembers],
+        () => true,
+        [...contractorMembers, ...developerMembers]
+      ),
+      pay_order_draft: filterOrFallback(
+        [...contractorMembers, ...developerMembers],
+        (m) => isAccountant(m.position),
+        []
+      ),
+      pay_order_approve: filterOrFallback(
+        [...contractorMembers, ...developerMembers],
+        (m) => isPM(m.position) || isExecOrAdmin(m.position),
+        [...contractorMembers, ...developerMembers].filter((m) => isPM(m.position))
+      ),
+      pay_order_pay: filterOrFallback(
+        [...contractorMembers, ...developerMembers],
+        (m) => isAccountant(m.position),
+        []
+      ),
     };
   }
 
@@ -4091,10 +4134,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
             value TEXT NOT NULL,
             updated_by VARCHAR REFERENCES users(id) ON DELETE SET NULL,
             updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-          );
+          )
+        `);
+        await db.execute(sql`
           INSERT INTO system_settings (key, value, updated_by, updated_at)
           VALUES (${settingKey}, ${val}, ${currentUser.user.id}, NOW())
-          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW();
+          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW()
         `);
       }
       const updated = await storage.getProjectWorkflowAssignments(req.params.projectId);
@@ -8946,8 +8991,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/projects/:projectId/rfqs", async (req, res) => {
     try {
-      const user = req.user as User | undefined;
+      const currentUser = await getCurrentUserWithOrg(req);
+      if (!currentUser) {
+        return res.status(401).json({ error: "Authentication required" });
+      }
+      const user = currentUser.user;
       const projectId = req.params.projectId;
+
+      const wfPerms = await storage.getProjectWorkflowPermissions(currentUser.user.id, projectId);
+      if (wfPerms.rfq_create?.hasConfig && !wfPerms.rfq_create.allowed) {
+        const names = wfPerms.rfq_create.assignedMembers.map((m) => m.name).join("، ");
+        return res.status(403).json({
+          error: `إنشاء طلب عرض السعر مخصص للأعضاء: ${names || "لا يوجد أعضاء محددين"}`
+        });
+      }
+
       const { items, supplierIds, ...rfqData } = req.body;
 
       const rfqNumber = rfqData.rfqNumber || (await storage.getNextRfqNumber(projectId));
@@ -9104,6 +9162,24 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/rfqs/:rfqId/quotations", async (req, res) => {
     try {
+      const rfq = await storage.getRfq(req.params.rfqId);
+      if (!rfq) {
+        return res.status(404).json({ error: "طلب عرض السعر غير موجود" });
+      }
+
+      const currentUser = await getCurrentUserWithOrg(req);
+      if (!currentUser) {
+        return res.status(401).json({ error: "Authentication required" });
+      }
+
+      const wfPerms = await storage.getProjectWorkflowPermissions(currentUser.user.id, rfq.projectId);
+      if (wfPerms.quote_submit?.hasConfig && !wfPerms.quote_submit.allowed) {
+        const names = wfPerms.quote_submit.assignedMembers.map((m) => m.name).join("، ");
+        return res.status(403).json({
+          error: `تسجيل عروض أسعار الموردين مخصص للأعضاء: ${names || "لا يوجد أعضاء محددين"}`
+        });
+      }
+
       const { items, ...quoteData } = req.body;
       // Validate through the schema so the mandatory supplier document is actually enforced
       // here, not only in the form.
@@ -9132,8 +9208,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       // Update RFQ status to 'evaluating' if still in 'draft' or 'sent'
-      const rfq = await storage.getRfq(req.params.rfqId);
-      if (rfq && (rfq.status === "draft" || rfq.status === "sent")) {
+      if (rfq.status === "draft" || rfq.status === "sent") {
         await storage.updateRfq(rfq.id, { status: "evaluating" });
       }
 
@@ -9195,7 +9270,25 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Award per item: one draft PO per supplier from { rfqItemId, quotationId } assignments.
   app.post("/api/rfqs/:rfqId/create-purchase-orders", async (req, res) => {
     try {
-      const user = req.user as User | undefined;
+      const rfq = await storage.getRfq(req.params.rfqId);
+      if (!rfq) {
+        return res.status(404).json({ message: "RFQ not found" });
+      }
+
+      const currentUser = await getCurrentUserWithOrg(req);
+      if (!currentUser) {
+        return res.status(401).json({ error: "Authentication required" });
+      }
+
+      const wfPerms = await storage.getProjectWorkflowPermissions(currentUser.user.id, rfq.projectId);
+      if (wfPerms.rfq_award?.hasConfig && !wfPerms.rfq_award.allowed) {
+        const names = wfPerms.rfq_award.assignedMembers.map((m) => m.name).join("، ");
+        return res.status(403).json({
+          error: `مقارنة وترسية عروض الأسعار مخصصة للأعضاء: ${names || "لا يوجد أعضاء محددين"}`
+        });
+      }
+
+      const user = currentUser.user;
       const assignments = Array.isArray(req.body?.assignments) ? req.body.assignments : [];
       const pos = await storage.createPurchaseOrdersFromAssignments(req.params.rfqId, assignments, user?.id);
       res.status(201).json(pos);
@@ -9259,8 +9352,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/projects/:projectId/purchase-orders", async (req, res) => {
     try {
-      const user = req.user as User | undefined;
+      const currentUser = await getCurrentUserWithOrg(req);
+      if (!currentUser) {
+        return res.status(401).json({ error: "Authentication required" });
+      }
+      const user = currentUser.user;
       const projectId = req.params.projectId;
+
+      const wfPerms = await storage.getProjectWorkflowPermissions(currentUser.user.id, projectId);
+      if (wfPerms.po_draft?.hasConfig && !wfPerms.po_draft.allowed) {
+        const names = wfPerms.po_draft.assignedMembers.map((m) => m.name).join("، ");
+        return res.status(403).json({
+          error: `إنشاء مسودة أمر الشراء مخصص للأعضاء: ${names || "لا يوجد أعضاء محددين"}`
+        });
+      }
+
       const { items, ...poData } = req.body;
 
       if (!poData.expectedDeliveryDate) {

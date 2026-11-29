@@ -224,6 +224,16 @@ export default function ProjectCreateRfq() {
     enabled: !!projectId,
   });
 
+  const { data: workflowPerms } = useQuery<
+    Record<string, { allowed: boolean; hasConfig: boolean; assignedMembers: { id: string; name: string }[] }>
+  >({
+    queryKey: ["/api/projects", projectId, "workflow-permissions"],
+    enabled: !!projectId,
+  });
+
+  const canCreateRfq = !workflowPerms?.rfq_create?.hasConfig || workflowPerms.rfq_create.allowed;
+  const rfqCreators = workflowPerms?.rfq_create?.assignedMembers?.map((m) => m.name).join("، ");
+
   const selectedSuppliers = suppliers.filter((s) => selectedSupplierIds.includes(s.id));
 
   const filteredSuppliers = suppliers.filter((s) => {
@@ -419,8 +429,9 @@ export default function ProjectCreateRfq() {
             <Button
               type="button"
               onClick={() => createRfqMutation.mutate()}
-              disabled={createRfqMutation.isPending}
-              className="rounded-xl h-10 px-5 font-bold gap-2 bg-primary hover:bg-primary/90 text-primary-foreground shadow-md shadow-primary/20"
+              disabled={createRfqMutation.isPending || !canCreateRfq}
+              title={!canCreateRfq ? `إنشاء طلب عرض السعر مخصص للأعضاء: ${rfqCreators || "أعضاء محددين"}` : undefined}
+              className="rounded-xl h-10 px-5 font-bold gap-2 bg-primary hover:bg-primary/90 text-primary-foreground shadow-md shadow-primary/20 disabled:opacity-50"
             >
               <Save className="w-4 h-4" />
               {createRfqMutation.isPending ? t("create_rfq.saving") : t("create_rfq.save_btn")}
@@ -431,6 +442,12 @@ export default function ProjectCreateRfq() {
 
       {/* Main Form Container */}
       <div className="max-w-7xl xl:max-w-[1550px] mx-auto px-4 sm:px-6 lg:px-8 pt-6 space-y-6">
+        {!canCreateRfq && (
+          <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-400 text-sm font-bold flex items-center gap-2">
+            <AlertCircle className="w-5 h-5 shrink-0" />
+            <span>إنشاء طلب عرض السعر مخصص للأعضاء: {rfqCreators || "أعضاء محددين في مصفوفة سير العمل"}</span>
+          </div>
+        )}
         {/* Top Row: General Information & Invited Suppliers (Side-by-Side) */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
           {/* Card 1: General Info */}
@@ -783,8 +800,9 @@ export default function ProjectCreateRfq() {
           <Button
             type="button"
             onClick={() => createRfqMutation.mutate()}
-            disabled={createRfqMutation.isPending}
-            className="rounded-xl h-11 px-8 font-bold gap-2 bg-primary hover:bg-primary/90 text-primary-foreground shadow-lg shadow-primary/20"
+            disabled={createRfqMutation.isPending || !canCreateRfq}
+            title={!canCreateRfq ? `إنشاء طلب عرض السعر مخصص للأعضاء: ${rfqCreators || "أعضاء محددين"}` : undefined}
+            className="rounded-xl h-11 px-8 font-bold gap-2 bg-primary hover:bg-primary/90 text-primary-foreground shadow-lg shadow-primary/20 disabled:opacity-50"
           >
             <Save className="w-4 h-4" />
             {createRfqMutation.isPending ? t("create_rfq.saving") : t("create_rfq.save_btn_long")}

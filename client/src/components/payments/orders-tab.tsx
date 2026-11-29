@@ -32,6 +32,7 @@ import {
   errorMessage,
   fmtDate,
   getJson,
+  getProjectPayPerms,
   invalidatePayments,
   money,
   useFocusFromUrl,
@@ -114,7 +115,7 @@ export function OrdersTab({ ctx, projectId, data, draft, onDraftClose, onStartDr
             {enumOptions("payment_order", PAYMENT_ORDER_STATUSES).map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
           </SelectContent>
         </Select>
-        {ctx.perms.isAccounting ? (
+        {getProjectPayPerms(ctx, projectId).orderDraft ? (
           <Button className="ms-auto" onClick={onStartDraft}>
             <Plus className="w-4 h-4 me-1" /> {t("orders.create_btn")}
           </Button>
@@ -368,7 +369,16 @@ export function CreateOrderDialog({ ctx, defaultProjectId, data, draft, onClose 
               <Label>{t("common.project")}</Label>
               <Select value={projectId} onValueChange={(v) => { setProjectId(v); setSourceId(""); }} disabled={!!draftProject}>
                 <SelectTrigger><SelectValue placeholder={t("common.select_project")} /></SelectTrigger>
-                <SelectContent>{ctx.projects.map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
+                <SelectContent>
+                  {ctx.projects
+                    .filter((p) => {
+                      if (draftProject && p.id === draftProject) return true;
+                      return kind === "subcontractor"
+                        ? (p.wf?.subCertPayment ?? ctx.perms.isAccounting)
+                        : (p.wf?.orderDraft ?? ctx.perms.isAccounting);
+                    })
+                    .map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
+                </SelectContent>
               </Select>
             </div>
             <div className="space-y-1.5">
@@ -652,7 +662,7 @@ function OriginalsControl({ ctx, order, data, compact, onOpen }: { ctx: Payments
       </Button>
     );
   }
-  if (!ctx.perms.isAccounting) return null;
+  if (!getProjectPayPerms(ctx, order.projectId).billRequest) return null;
   return compact ? (
     <Button type="button" size="icon" variant="ghost" className="h-7 w-7" title={t("orders.request_original")} disabled={ask.isPending} onClick={(e) => { e.stopPropagation(); ask.mutate(); }}>
       <FileSearch className="w-4 h-4" />
@@ -762,7 +772,8 @@ function OrderDialog({ ctx, row, data, onClose, onOpenBillRequest }: { ctx: Paym
     onError: (e) => toast({ title: t("errors.action_failed"), description: errorMessage(e), variant: "destructive" }),
   });
 
-  const { isAccounting, canApprove } = ctx.perms;
+  const wf = getProjectPayPerms(ctx, row.projectId);
+  const canPayThisOrder = wf.orderPay || (Boolean(row.subcontractorCertificateId) && wf.subCertPayment);
   const ownOrder = row.createdBy === user?.id && user?.role !== "super_admin";
   const editable = ["draft", "rejected", "pending_approval", "approved"].includes(row.status);
 
@@ -919,38 +930,38 @@ function OrderDialog({ ctx, row, data, onClose, onOpenBillRequest }: { ctx: Paym
       footer={
         <>
           {/* The step this order is waiting for comes first */}
-          {isAccounting && ["draft", "rejected"].includes(row.status) && (
+          {wf.orderDraft && ["draft", "rejected"].includes(row.status) && (
             <Button disabled={act.isPending} onClick={() => act.mutate({ action: "submit" })}>
               <Send className="w-4 h-4 me-1" /> {t("orders.send_for_approval")}
             </Button>
           )}
-          {/* A transfer request: the project manager first, then accounting */}
-          {row.status === "requested" && canApprove && (
+          {/* A transfer request: the project manager / approver first, then accounting / drafter */}
+          {row.status === "requested" && wf.orderApprove && (
             <Button disabled={act.isPending || ownOrder} title={ownOrder ? t("orders.cannot_approve_own_request") : undefined} onClick={() => act.mutate({ action: "approve_request" })}>
               <CheckCircle2 className="w-4 h-4 me-1" /> {t("orders.pm_approve")}
             </Button>
           )}
-          {row.status === "request_approved" && isAccounting && (
+          {row.status === "request_approved" && wf.orderDraft && (
             <Button disabled={act.isPending} onClick={() => act.mutate({ action: "accept_request" })}>
               <CheckCircle2 className="w-4 h-4 me-1" /> {t("orders.accept_as_order")}
             </Button>
           )}
-          {canApprove && row.status === "pending_approval" && (
+          {wf.orderApprove && row.status === "pending_approval" && (
             <Button disabled={act.isPending || ownOrder} title={ownOrder ? t("orders.cannot_approve_own") : undefined} onClick={() => act.mutate({ action: "approve" })}>
               <CheckCircle2 className="w-4 h-4 me-1" /> {t("orders.approve_order")}
             </Button>
           )}
-          {isAccounting && row.status === "approved" && (
+          {canPayThisOrder && row.status === "approved" && (
             <Button disabled={act.isPending} onClick={() => setPanel("pay")}>
               <Banknote className="w-4 h-4 me-1" /> {t("orders.record_payment")}
             </Button>
           )}
-          {canApprove && row.status === "pending_approval" && (
+          {wf.orderApprove && row.status === "pending_approval" && (
             <Button variant="outline" disabled={act.isPending} onClick={() => setPanel("reject")}>
               <XCircle className="w-4 h-4 me-1" /> {t("common.reject")}
             </Button>
           )}
-          {((row.status === "requested" && canApprove) || (row.status === "request_approved" && isAccounting)) && (
+          {((row.status === "requested" && wf.orderApprove) || (row.status === "request_approved" && wf.orderDraft)) && (
             <Button variant="outline" disabled={act.isPending} onClick={() => setPanel("decline")}>
               <XCircle className="w-4 h-4 me-1" /> {t("orders.decline_btn")}
             </Button>
@@ -965,7 +976,7 @@ function OrderDialog({ ctx, row, data, onClose, onOpenBillRequest }: { ctx: Paym
               <Ban className="w-4 h-4 me-1" /> {t("common.withdraw_request")}
             </Button>
           )}
-          {isAccounting && ["draft", "pending_approval", "approved", "rejected"].includes(row.status) && (
+          {wf.orderDraft && ["draft", "pending_approval", "approved", "rejected"].includes(row.status) && (
             <Button variant="ghost" className="text-destructive" disabled={act.isPending} onClick={() => act.mutate({ action: "cancel" })}>
               <Ban className="w-4 h-4 me-1" /> {t("common.cancel")}
             </Button>
@@ -1029,7 +1040,7 @@ function OrderDialog({ ctx, row, data, onClose, onOpenBillRequest }: { ctx: Paym
       <LatestActivity entityType="payment_order" entityId={row.id} group="payment_order" />
 
       <div className="rounded-md border border-dashed border-primary/20 bg-primary/5 p-3 space-y-2.5">
-        {isAccounting && linkedErpPeName && (
+        {(wf.orderDraft || canPayThisOrder) && linkedErpPeName && (
           <div className="flex items-center justify-between gap-2 flex-wrap pb-2 border-b border-primary/15">
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <Plug className="w-3.5 h-3.5 text-primary" />
@@ -1054,9 +1065,9 @@ function OrderDialog({ ctx, row, data, onClose, onOpenBillRequest }: { ctx: Paym
           entityId={row.id}
           projectId={row.projectId}
           files={row.attachments}
-          editable={isAccounting && editable}
+          editable={(wf.orderDraft || canPayThisOrder) && editable}
           hint={t("orders.attachment_hint")}
-          canRemove={() => true}
+          canRemove={(f) => f.uploadedBy === user?.id || wf.orderDraft || canPayThisOrder}
         />
       </div>
     </PaymentDialog>

@@ -201,40 +201,197 @@ export async function parseContractBoqExcel(
   const sheetName = wb.SheetNames[0];
   if (!sheetName) return { items: [], warnings: ["No worksheet found in file"] };
   const sheet = wb.Sheets[sheetName];
-  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: "" });
 
-  const normalizeKey = (k: string) => k.trim().toLowerCase().replace(/[\s_\-()/%]+/g, "");
-  const pick = (row: Record<string, unknown>, candidates: string[]): string => {
-    for (const [k, v] of Object.entries(row)) {
-      const nk = normalizeKey(k);
-      if (candidates.some((c) => nk === c || nk.includes(c))) {
-        const s = String(v ?? "").trim();
-        if (s !== "") return s;
+  // Read as 2D array of cells to support dynamic header row detection (template vs exported BOQ with titles)
+  const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: "" });
+  if (!matrix || matrix.length === 0) return { items: [], warnings: ["File is empty"] };
+
+  const normalizeKey = (k: unknown) =>
+    String(k ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/[\s_\-()/%/\\#:]+/g, "");
+
+  // Score candidate header rows to find the actual table header
+  const headerKeywords = [
+    "رقمالبند", "رقمبند", "itemcode", "itemno", "code", "الرقم",
+    "وصفالبند", "الوصف", "وصف", "description", "itemname", "البيان",
+    "الوحدة", "unit", "uom",
+    "كميةالعقد", "الكمية", "كمية", "contractqty", "qty", "quantity",
+    "سعرالوحدة", "السعر", "unitrate", "rate", "unitprice",
+    "طريقةالحساب", "billingmode", "القسم", "section",
+  ];
+
+  let headerRowIdx = 0;
+  let maxScore = -1;
+  const scanLimit = Math.min(15, matrix.length);
+  for (let r = 0; r < scanLimit; r++) {
+    const row = matrix[r];
+    if (!Array.isArray(row)) continue;
+    let score = 0;
+    for (const cell of row) {
+      const nk = normalizeKey(cell);
+      if (nk && headerKeywords.some((kw) => nk === kw || nk.includes(kw))) {
+        score++;
       }
     }
-    return "";
+    if (score > maxScore) {
+      maxScore = score;
+      headerRowIdx = r;
+    }
+  }
+
+  // Extract raw header titles
+  const headerRow = (matrix[headerRowIdx] as unknown[]) || [];
+  const headers = headerRow.map((cell) => String(cell ?? "").trim());
+
+  // Function to find column index with strict exact matching first, then guarded substring matching
+  const findColIndex = (
+    exactCandidates: string[],
+    partialCandidates: string[] = [],
+    exclusions: string[] = [],
+  ): number => {
+    const normHeaders = headers.map((h) => normalizeKey(h));
+
+    // Phase 1: Exact matches (priority order of candidates)
+    for (const cand of exactCandidates) {
+      const idx = normHeaders.findIndex((nh) => nh === cand);
+      if (idx !== -1) return idx;
+    }
+
+    // Phase 2: Partial matches with exclusions
+    for (const cand of partialCandidates) {
+      const idx = normHeaders.findIndex((nh) => {
+        if (!nh || !nh.includes(cand)) return false;
+        if (exclusions.some((ex) => nh.includes(ex))) return false;
+        return true;
+      });
+      if (idx !== -1) return idx;
+    }
+
+    return -1;
   };
 
-  const toNum = (s: string, fallback = 0) => {
-    const cleaned = s.replace(/[,،\s]/g, "");
-    const n = Number(cleaned);
+  const colMapping = {
+    // Description: exact matches first, never match item codes, prices, quantities, numbers
+    desc: findColIndex(
+      ["وصفالبند", "الوصف", "وصف", "تفاصيلالبند", "بيانالبند", "البيان", "اسمالبند", "المادة", "اسمالمادة", "description", "itemdescription", "itemname", "desc"],
+      ["وصف", "description", "تفاصيل"],
+      ["رقم", "كود", "رمز", "code", "no", "number", "سعر", "فئة", "rate", "price", "إجمالي", "اجمالي", "total", "amount", "كمية", "qty"],
+    ),
+    // Item Code: exact matches first, never match description, rate, quantity
+    itemCode: findColIndex(
+      ["رقمالبند", "رقمبند", "الكود", "كودالبند", "رمزالبند", "الرقم", "رقم", "تسلسل", "م", "itemcode", "itemno", "itemnumber", "code"],
+      ["رقمالبند", "كودالبند", "رمزالبند", "itemcode", "itemno", "تسلسل"],
+      ["وصف", "desc", "تكلفة", "cost", "سعر", "rate", "كمية", "qty"],
+    ),
+    section: findColIndex(
+      ["القسمالتصنيف", "القسم", "التصنيف", "الباب", "المجموعة", "الفئة", "section", "division", "category", "group"],
+      ["تصنيف", "قسم", "section", "division", "category"],
+      ["سعر", "rate", "وصف", "رقم"],
+    ),
+    costCode: findColIndex(
+      ["كودالتكلفة", "رمزالتكلفة", "التكلفة", "wbs", "costcode", "wbscode", "cost_code"],
+      ["كودالتكلفة", "رمزالتكلفة", "costcode", "wbs"],
+      [],
+    ),
+    unit: findColIndex(
+      ["الوحدة", "وحدة", "وحدةالقياس", "unit", "uom", "unitofmeasure"],
+      ["وحدة", "unit", "uom"],
+      ["سعر", "rate", "price"],
+    ),
+    billingMode: findColIndex(
+      ["طريقةالحسابqtyprogress", "طريقةالحساب", "طريقةالاحتساب", "طريقةالفوترة", "نوعالاحتساب", "نوعالحساب", "طريقةالدفع", "billingmodeqtyprogress", "billingmode", "billingtype", "calcmethod", "mode"],
+      ["طريقةالحساب", "طريقةالاحتساب", "نوعالاحتساب", "billingmode"],
+      [],
+    ),
+    // Contract Qty: must NEVER match mode headers (e.g. contains طريقة, mode, progress, billing) or prices
+    contractQty: findColIndex(
+      ["كميةالعقد", "كميةعقد", "الكميةالتعاقدية", "الكمية", "كمية", "contractqty", "contractquantity", "quantity", "qty"],
+      ["كمية", "quantity"],
+      ["طريقة", "mode", "billing", "سعر", "rate", "price", "إجمالي", "اجمالي", "total", "amount", "progress"],
+    ),
+    unitRate: findColIndex(
+      ["سعرالوحدة", "سعرعقد", "سعرالبند", "السعر", "سعر", "الفئة", "فئة", "unitrate", "unitprice", "rate", "price"],
+      ["سعرالوحدة", "unitrate", "unitprice", "سعر", "فئة"],
+      ["إجمالي", "اجمالي", "total", "amount", "قيمة"],
+    ),
+    contractAmount: findColIndex(
+      ["إجماليالعقد", "اجماليالعقد", "إجماليالبند", "اجماليالبند", "الإجمالي", "الاجمالي", "إجمالي", "اجمالي", "قيمةالبند", "القيمة", "contractamount", "totalamount", "total", "amount"],
+      ["إجمالي", "اجمالي", "قيمةالبند", "total", "amount"],
+      ["سعر", "rate", "فئة"],
+    ),
+    isVariation: findColIndex(
+      ["أمرتغييرنعملا", "امرتغييرنعملا", "أمرتغيير", "امرتغيير", "أوامرالتغيير", "أمرالتغيير", "نطاقالعمل", "النطاق", "isvariationyesno", "isvariation", "variation", "scope"],
+      ["أمرتغيير", "امرتغيير", "أوامرالتغيير", "isvariation"],
+      ["مرجع", "ref"],
+    ),
+    variationRef: findColIndex(
+      ["مرجعأمرالتغيير", "مرجعامرتغيير", "مرجعأمرتغيير", "مرجعvo", "رقمأمرالتغيير", "voref", "variationref", "vo_ref"],
+      ["مرجع", "voref", "variationref"],
+      [],
+    ),
+    notes: findColIndex(
+      ["ملاحظات", "ملاحظة", "notes", "note", "remarks", "comments"],
+      ["ملاحظ", "remark", "comment"],
+      [],
+    ),
+  };
+
+  const getCell = (row: unknown[], colIdx: number): string => {
+    if (colIdx < 0 || !Array.isArray(row) || colIdx >= row.length) return "";
+    const v = row[colIdx];
+    if (v === undefined || v === null) return "";
+    return String(v).trim();
+  };
+
+  const toNum = (v: unknown, fallback = 0) => {
+    if (typeof v === "number") return Number.isFinite(v) ? v : fallback;
+    const str = String(v ?? "").replace(/[,،\s]/g, "");
+    const n = Number(str);
     return Number.isFinite(n) ? n : fallback;
   };
 
   const items: ContractBoqItemDto[] = [];
   const warnings: string[] = [];
 
-  rawRows.forEach((raw, idx) => {
-    const desc = pick(raw, ["description", "desc", "itemname", "الوصف", "وصفالبند", "البيان", "البند"]);
-    if (!desc) return; // skip blank or subtotal lines without description
+  const dataRows = matrix.slice(headerRowIdx + 1);
 
-    const itemCode = pick(raw, ["itemcode", "itemno", "code", "رقمالبند", "الكود", "الرقم"]) || `${items.length + 1}`;
-    const section = pick(raw, ["section", "group", "division", "category", "القسم", "التصنيف", "الباب"]) || null;
-    const costCode = pick(raw, ["costcode", "wbs", "كودالتكلفة", "رمزالتكلفة"]) || null;
-    const unit = pick(raw, ["unit", "uom", "الوحدة", "وحدةالقياس"]) || "LS";
-    const modeRaw = pick(raw, ["billingmode", "mode", "type", "طريقةالحساب", "نوعالاحتساب"]).toLowerCase();
+  dataRows.forEach((rowRaw, idx) => {
+    if (!Array.isArray(rowRaw) || rowRaw.every((c) => c === "" || c === null || c === undefined)) {
+      return; // Skip empty rows
+    }
+
+    const desc = getCell(rowRaw, colMapping.desc);
+    if (!desc) return; // skip blank rows or lines without description
+
+    // Skip summary / total rows
+    const lowerDesc = desc.toLowerCase();
+    if (
+      desc.startsWith("إجمالي") ||
+      desc.startsWith("اجمالي") ||
+      lowerDesc.startsWith("total") ||
+      lowerDesc.includes("scope total") ||
+      lowerDesc.includes("revised contract total")
+    ) {
+      return;
+    }
+
+    const itemCode = getCell(rowRaw, colMapping.itemCode) || `${items.length + 1}`;
+    const section = getCell(rowRaw, colMapping.section) || null;
+    const costCode = getCell(rowRaw, colMapping.costCode) || null;
+    const unit = getCell(rowRaw, colMapping.unit) || "LS";
+
+    const modeRaw = getCell(rowRaw, colMapping.billingMode).toLowerCase();
     let billingMode: BoqBillingMode = defaultBillingMode;
-    if (modeRaw.includes("progress") || modeRaw.includes("%") || modeRaw.includes("نسبة") || modeRaw.includes("انجاز") || modeRaw.includes("إنجاز") || modeRaw === "ls") {
+    if (
+      modeRaw.includes("progress") ||
+      modeRaw.includes("%") ||
+      modeRaw.includes("نسبة") ||
+      modeRaw.includes("انجاز") ||
+      modeRaw.includes("إنجاز") ||
+      modeRaw === "ls"
+    ) {
       billingMode = "progress";
     } else if (modeRaw.includes("qty") || modeRaw.includes("quantity") || modeRaw.includes("كمي")) {
       billingMode = "qty";
@@ -242,14 +399,15 @@ export async function parseContractBoqExcel(
       billingMode = "progress";
     }
 
-    const qtyRaw = pick(raw, ["contractqty", "qty", "quantity", "كميةالعقد", "الكمية"]);
-    const rateRaw = pick(raw, ["unitrate", "rate", "unitprice", "price", "سعرالوحدة", "السعر", "الفئة"]);
-    const totalRaw = pick(raw, ["contractamount", "totalamount", "total", "amount", "الإجمالي", "الاجمالي", "قيمةالبند"]);
+    const rawQtyVal = colMapping.contractQty >= 0 ? rowRaw[colMapping.contractQty] : "";
+    const rawRateVal = colMapping.unitRate >= 0 ? rowRaw[colMapping.unitRate] : "";
+    const rawTotalVal = colMapping.contractAmount >= 0 ? rowRaw[colMapping.contractAmount] : "";
 
-    let contractQty = qtyRaw ? Math.max(0, roundQty(toNum(qtyRaw, 1))) : 1;
-    let unitRate = rateRaw ? Math.max(0, roundMoney(toNum(rateRaw, 0))) : 0;
-    if (unitRate === 0 && totalRaw) {
-      const parsedTotal = Math.max(0, roundMoney(toNum(totalRaw, 0)));
+    let contractQty = colMapping.contractQty >= 0 && rawQtyVal !== "" ? Math.max(0, roundQty(toNum(rawQtyVal, 1))) : 1;
+    let unitRate = colMapping.unitRate >= 0 && rawRateVal !== "" ? Math.max(0, roundMoney(toNum(rawRateVal, 0))) : 0;
+
+    if (unitRate === 0 && rawTotalVal !== "") {
+      const parsedTotal = Math.max(0, roundMoney(toNum(rawTotalVal, 0)));
       if (contractQty > 0) unitRate = roundMoney(parsedTotal / contractQty);
       else {
         contractQty = 1;
@@ -257,15 +415,15 @@ export async function parseContractBoqExcel(
       }
     }
 
-    const voRaw = pick(raw, ["isvariation", "variation", "scope", "أمرالتغيير", "امرتغيير", "أوامرالتغيير"]).toLowerCase();
-    const variationRef = pick(raw, ["voref", "variationref", "مرجعأمرالتغيير", "مرجعvo"]) || null;
+    const voRaw = getCell(rowRaw, colMapping.isVariation).toLowerCase();
+    const variationRef = getCell(rowRaw, colMapping.variationRef) || null;
     const isVariation =
       Boolean(variationRef) ||
       ["yes", "true", "1", "vo", "variation", "نعم", "أمر تغيير", "تغيير", "إضافي"].some((tok) => voRaw.includes(tok));
-    const notes = pick(raw, ["notes", "note", "remarks", "ملاحظات"]) || null;
+    const notes = getCell(rowRaw, colMapping.notes) || null;
 
     if (unitRate === 0) {
-      warnings.push(`Row ${idx + 2} (${itemCode}): unit rate is 0`);
+      warnings.push(`Row ${idx + headerRowIdx + 2} (${itemCode}): unit rate is 0`);
     }
 
     items.push({

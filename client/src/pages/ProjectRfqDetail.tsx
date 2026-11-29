@@ -54,6 +54,20 @@ export default function ProjectRfqDetail() {
     queryKey: ["/api/rfqs", rfqId, "ordered-items"],
     enabled: !!rfqId,
   });
+
+  const { data: workflowPerms } = useQuery<
+    Record<string, { allowed: boolean; hasConfig: boolean; assignedMembers: { id: string; name: string }[] }>
+  >({
+    queryKey: ["/api/projects", projectId, "workflow-permissions"],
+    enabled: !!projectId,
+  });
+
+  const canSubmitQuote = !workflowPerms?.quote_submit?.hasConfig || workflowPerms.quote_submit.allowed;
+  const quoteSubmitters = workflowPerms?.quote_submit?.assignedMembers?.map((m) => m.name).join("، ");
+
+  const canAwardRfq = !workflowPerms?.rfq_award?.hasConfig || workflowPerms.rfq_award.allowed;
+  const rfqAwarders = workflowPerms?.rfq_award?.assignedMembers?.map((m) => m.name).join("، ");
+
   const orderedMap = useMemo(() => {
     const m = new Map<string, OrderedItem>();
     orderedItems.forEach((o) => m.set(o.rfqItemId, o));
@@ -132,11 +146,18 @@ export default function ProjectRfqDetail() {
               setQuoteSupplierId(undefined);
               setQuoteOpen(true);
             }}
+            disabled={!canSubmitQuote}
+            title={!canSubmitQuote ? `تسجيل عروض الأسعار مخصص للأعضاء: ${quoteSubmitters || "أعضاء محددين"}` : undefined}
             className="gap-1.5"
           >
             <Plus className="w-4 h-4" /> Add Quotation
           </Button>
-          <Button onClick={() => setTab("award")} disabled={quotations.length === 0} className="gap-1.5">
+          <Button
+            onClick={() => setTab("award")}
+            disabled={quotations.length === 0 || !canAwardRfq}
+            title={!canAwardRfq ? `المقارنة والترسية مخصصة للأعضاء: ${rfqAwarders || "أعضاء محددين"}` : undefined}
+            className="gap-1.5"
+          >
             <Award className="w-4 h-4" /> Compare & Award ({quotations.length})
           </Button>
         </div>

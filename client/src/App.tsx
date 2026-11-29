@@ -47,6 +47,7 @@ const ProjectMaterialGallery = lazy(() => import("@/pages/ProjectMaterialGallery
 const ProjectSnagList = lazy(() => import("@/pages/ProjectSnagList"));
 const ProjectProgressMatrix = lazy(() => import("@/pages/ProjectProgressMatrix"));
 const ProjectSubcontractors = lazy(() => import("@/pages/ProjectSubcontractors"));
+const ProjectWorkflow = lazy(() => import("@/pages/ProjectWorkflow"));
 const SubcontractorCertificateDetail = lazy(() => import("@/pages/SubcontractorCertificateDetail"));
 const Payments = lazy(() => import("@/pages/Payments"));
 const Permits = lazy(() => import("@/pages/Permits"));
@@ -123,6 +124,7 @@ function ProtectedRoutes() {
       <Route path="/projects/:projectId/snag-list" component={ProjectSnagList} />
       <Route path="/projects/:projectId/progress-matrix" component={ProjectProgressMatrix} />
       <Route path="/projects/:projectId/subcontractors" component={ProjectSubcontractors} />
+      <Route path="/projects/:projectId/workflow" component={ProjectWorkflow} />
       <Route path="/projects/:projectId/storage" component={ProjectStorage} />
       <Route path="/projects/:projectId/requests" component={ProjectRequests} />
       <Route path="/projects/:projectId" component={ProjectDetail} />

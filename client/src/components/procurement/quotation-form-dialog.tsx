@@ -53,6 +53,16 @@ export function QuotationFormDialog({
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
+  const { data: workflowPerms } = useQuery<
+    Record<string, { allowed: boolean; hasConfig: boolean; assignedMembers: { id: string; name: string }[] }>
+  >({
+    queryKey: ["/api/projects", projectId, "workflow-permissions"],
+    enabled: !!projectId,
+  });
+
+  const canSubmitQuote = !workflowPerms?.quote_submit?.hasConfig || workflowPerms.quote_submit.allowed;
+  const quoteSubmitters = workflowPerms?.quote_submit?.assignedMembers?.map((m) => m.name).join("، ");
+
   const [selectedRfqId, setSelectedRfqId] = useState<string>(initialRfqId || "");
   const [selectedSupplierId, setSelectedSupplierId] = useState<string>(initialSupplierId || "");
   const [quotationNumber, setQuotationNumber] = useState("");
@@ -472,9 +482,15 @@ export function QuotationFormDialog({
           <Button
             type="button"
             onClick={() => createQuotationMutation.mutate()}
-            disabled={createQuotationMutation.isPending || !attachedDoc}
-            title={!attachedDoc ? t("quotation.attach_supplier_first") : undefined}
-            className="rounded-xl font-bold gap-2 bg-amber-600 hover:bg-amber-700 text-white"
+            disabled={createQuotationMutation.isPending || !attachedDoc || !canSubmitQuote}
+            title={
+              !canSubmitQuote
+                ? `تسجيل عروض الأسعار مخصص للأعضاء: ${quoteSubmitters || "أعضاء محددين"}`
+                : !attachedDoc
+                ? t("quotation.attach_supplier_first")
+                : undefined
+            }
+            className="rounded-xl font-bold gap-2 bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-50"
           >
             {createQuotationMutation.isPending ? t("quotation.saving") : t("quotation.save_quote")}
           </Button>
