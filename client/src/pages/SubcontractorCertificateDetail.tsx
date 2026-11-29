@@ -354,6 +354,8 @@ export default function SubcontractorCertificateDetail() {
     [subContracts, activeContractId]
   );
 
+  const closedContractBlocker = Boolean(editable && selectedContract && selectedContract.status !== "active");
+
   // Auto-apply initial contract or default sum of contracts for a new certificate once contracts load
   useEffect(() => {
     if (!isNew || !form.subcontractorId || contracts.length === 0) return;
@@ -875,6 +877,7 @@ export default function SubcontractorCertificateDetail() {
                 !effectiveProjectId ||
                 !form.subcontractorId ||
                 Boolean(openCertBlocker) ||
+                closedContractBlocker ||
                 hasBoqValidationErrors
               }
               onClick={() => saveMutation.mutate()}
@@ -895,6 +898,7 @@ export default function SubcontractorCertificateDetail() {
                 !effectiveProjectId ||
                 !form.subcontractorId ||
                 Boolean(openCertBlocker) ||
+                closedContractBlocker ||
                 hasBoqValidationErrors
               }
               onClick={() => saveAndSubmitMutation.mutate()}
@@ -1006,6 +1010,32 @@ export default function SubcontractorCertificateDetail() {
           <div>
             <div className="font-bold">{t("certificates.reject_reason_prefix")}</div>
             <div className="mt-1">{certData.rejectReason}</div>
+          </div>
+        </div>
+      )}
+
+      {/* Closed (Settled / Terminated) Contract Lock Banner */}
+      {closedContractBlocker && selectedContract && (
+        <div
+          className="rounded-2xl border-2 border-destructive/40 bg-destructive/10 p-4 flex items-start gap-3"
+          data-testid="closed-contract-banner"
+        >
+          <AlertTriangle className="w-5 h-5 text-destructive shrink-0 mt-0.5" />
+          <div className="space-y-0.5 text-sm">
+            <div className="font-bold text-destructive">
+              {selectedContract.status === "settled"
+                ? isAr
+                  ? `العقد (${selectedContract.contractNo}) مقفل — تمت المخالصة النهائية`
+                  : `Contract (${selectedContract.contractNo}) is closed — Final Settlement completed`
+                : isAr
+                  ? `العقد (${selectedContract.contractNo}) مقفل — تم سحب العمل / الإنهاء`
+                  : `Contract (${selectedContract.contractNo}) is closed — Terminated`}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {isAr
+                ? "لا يمكن إنشاء أو تعديل أو تقديم مستخلص على عقد مقفل. يرجى إعادة فتح العقد أولاً إذا كنت بحاجة لإصدار مستخلص تسوية ختامي."
+                : "Certificates cannot be created, edited, or submitted on a settled or terminated contract. Reopen the contract first if a final adjustment certificate is required."}
+            </p>
           </div>
         </div>
       )}
@@ -1158,14 +1188,14 @@ export default function SubcontractorCertificateDetail() {
       {hasBoq ? (
         <CertificateBoqTable
           lines={boqLines}
-          editable={Boolean(editable && !openCertBlocker)}
+          editable={Boolean(editable && !openCertBlocker && !closedContractBlocker)}
           onChangeLines={setBoqLines}
-          onSyncFromContract={editable && form.contractId ? syncBoqFromContract : undefined}
+          onSyncFromContract={editable && !closedContractBlocker && form.contractId ? syncBoqFromContract : undefined}
           syncing={boqPreviewFetching}
           onManageContractBoq={form.contractId ? () => setManagingContractBoq(true) : undefined}
           contractNo={selectedContract?.contractNo ?? null}
         />
-      ) : editable && form.contractId && !openCertBlocker ? (
+      ) : editable && form.contractId && !openCertBlocker && !closedContractBlocker ? (
         <div className="rounded-2xl border border-dashed border-primary/30 bg-primary/[0.03] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 text-sm">
             <div className="w-9 h-9 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">

@@ -11,7 +11,7 @@ import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
 import { money, fmtDate, fmtDateTime } from "@/lib/i18n-format";
 import { cn } from "@/lib/utils";
-import type { PaymentEntityType, PoSummary } from "@shared/payments";
+import type { AttachmentEntityType, PaymentEntityType, PoSummary } from "@shared/payments";
 import type { ProjectPaymentsPermissions } from "@shared/payments-workflow";
 import { enumText, type EnumGroup } from "@/lib/enums";
 import { useTranslation } from "react-i18next";
@@ -298,7 +298,7 @@ export function LatestActivity({ entityType, entityId, group }: { entityType: Pa
 }
 
 // The server only accepts files under /projects/<id>/payments/, which is where this uploads them
-async function uploadToPayments(file: File, projectId: string) {
+export async function uploadToPayments(file: File, projectId: string) {
   const presign = await fetch("/api/uploads/request-url", {
     method: "POST",
     credentials: "include",
@@ -323,18 +323,22 @@ async function uploadToPayments(file: File, projectId: string) {
 }
 
 interface AttachmentsPanelProps {
-  entityType: PaymentEntityType;
+  entityType: AttachmentEntityType;
   entityId: string;
   projectId: string;
   files: PaymentFile[];
   // Whether the viewer may add/remove files right now (depends on the record's status)
   editable: boolean;
+  // Optional custom heading / empty message / required indicator
+  title?: string;
+  emptyText?: string;
+  required?: boolean;
   // Shown above the list so the user knows what to attach
   hint?: string;
   canRemove: (file: PaymentFile) => boolean;
 }
 
-export function AttachmentsPanel({ entityType, entityId, projectId, files = [], editable, hint, canRemove }: AttachmentsPanelProps) {
+export function AttachmentsPanel({ entityType, entityId, projectId, files = [], editable, title, emptyText, required, hint, canRemove }: AttachmentsPanelProps) {
   const safeFiles = files ?? [];
   const { t } = useTranslation("payments");
   const { toast } = useToast();
@@ -380,7 +384,10 @@ export function AttachmentsPanel({ entityType, entityId, projectId, files = [], 
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-sm font-bold">
-          <Paperclip className="w-4 h-4" /> {t("attachments.title")} <span className="text-muted-foreground font-normal">({safeFiles.length})</span>
+          <Paperclip className="w-4 h-4" />
+          <span>{title ?? t("attachments.title")}</span>
+          {required && <span className="text-destructive">*</span>}
+          <span className="text-muted-foreground font-normal">({safeFiles.length})</span>
         </div>
         {editable && (
           <>
@@ -394,7 +401,9 @@ export function AttachmentsPanel({ entityType, entityId, projectId, files = [], 
       </div>
       {hint && editable && <p className="text-xs text-muted-foreground">{hint}</p>}
       {safeFiles.length === 0 ? (
-        <p className="text-sm text-muted-foreground border border-dashed rounded-xl p-4 text-center">{t("attachments.none")}</p>
+        <p className={cn("text-sm text-muted-foreground border border-dashed rounded-xl p-4 text-center", required && editable && "border-destructive/40 bg-destructive/5 text-destructive/90")}>
+          {emptyText ?? t("attachments.none")}
+        </p>
       ) : (
         <ul className="space-y-1.5">
           {safeFiles.map((f) => (

@@ -76,8 +76,10 @@ import {
   STANDING_IPC_ORDER_STATUSES,
   isStandingIpcOrderStatus,
   PAYMENT_ENTITY_TYPES,
+  ATTACHMENT_ENTITY_TYPES,
   PAYMENT_METHODS,
   type PaymentEntityType,
+  type AttachmentEntityType,
   type PaymentsPermissions,
   type PaymentsReport,
   type PaymentMethod,
@@ -339,7 +341,7 @@ const orderTransitionSchema = z.object({
 });
 
 const attachmentSchema = z.object({
-  entityType: z.enum(PAYMENT_ENTITY_TYPES as unknown as [string, ...string[]]),
+  entityType: z.enum(ATTACHMENT_ENTITY_TYPES as unknown as [string, ...string[]]),
   entityId: z.string().min(1),
   fileName: z.string().trim().min(1).max(300),
   objectPath: z.string().min(1).max(1000),
@@ -2215,18 +2217,40 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
 
   // ---- Subcontractor Contracts & BOQ (عقود مقاولي الباطن وجداول الكميات) ----
   const enrichContractsWithBoqStats = async <T extends { id: string }>(rows: T[]) => {
-    if (rows.length === 0) return [] as (T & { boqItemCount: number; boqOriginalTotal: number; boqVariationsTotal: number; pendingVoCount: number })[];
+    if (rows.length === 0) {
+      return [] as (T & {
+        boqItemCount: number;
+        boqOriginalTotal: number;
+        boqVariationsTotal: number;
+        pendingVoCount: number;
+        attachments: (typeof paymentAttachments.$inferSelect)[];
+        settlementAttachments: (typeof paymentAttachments.$inferSelect)[];
+      })[];
+    }
     const contractIds = rows.map((r) => r.id);
-    const boqRows = await db
-      .select({
-        contractId: subcontractorContractBoqItems.contractId,
-        contractAmount: subcontractorContractBoqItems.contractAmount,
-        isVariation: subcontractorContractBoqItems.isVariation,
-        voStatus: subcontractorContractBoqItems.voStatus,
-      })
-      .from(subcontractorContractBoqItems)
-      .where(inArray(subcontractorContractBoqItems.contractId, contractIds))
-      .catch(() => []);
+    const [boqRows, attachmentRows] = await Promise.all([
+      db
+        .select({
+          contractId: subcontractorContractBoqItems.contractId,
+          contractAmount: subcontractorContractBoqItems.contractAmount,
+          isVariation: subcontractorContractBoqItems.isVariation,
+          voStatus: subcontractorContractBoqItems.voStatus,
+        })
+        .from(subcontractorContractBoqItems)
+        .where(inArray(subcontractorContractBoqItems.contractId, contractIds))
+        .catch(() => []),
+      db
+        .select()
+        .from(paymentAttachments)
+        .where(
+          and(
+            inArray(paymentAttachments.entityType, ["subcontractor_contract", "subcontractor_contract_settlement"]),
+            inArray(paymentAttachments.entityId, contractIds),
+          ),
+        )
+        .orderBy(paymentAttachments.createdAt)
+        .catch(() => []),
+    ]);
     const statsByContract = new Map<string, { count: number; orig: number; vo: number; pendingVo: number }>();
     for (const b of boqRows) {
       const cur = statsByContract.get(b.contractId) ?? { count: 0, orig: 0, vo: 0, pendingVo: 0 };
@@ -2239,6 +2263,15 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       }
       statsByContract.set(b.contractId, cur);
     }
+    const contractFilesByContract = new Map<string, (typeof paymentAttachments.$inferSelect)[]>();
+    const settlementFilesByContract = new Map<string, (typeof paymentAttachments.$inferSelect)[]>();
+    for (const f of attachmentRows) {
+      if (f.entityType === "subcontractor_contract_settlement") {
+        settlementFilesByContract.set(f.entityId, [...(settlementFilesByContract.get(f.entityId) ?? []), f]);
+      } else {
+        contractFilesByContract.set(f.entityId, [...(contractFilesByContract.get(f.entityId) ?? []), f]);
+      }
+    }
     return rows.map((r) => {
       const s = statsByContract.get(r.id);
       return {
@@ -2247,6 +2280,8 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
         boqOriginalTotal: roundMoney(s?.orig ?? 0),
         boqVariationsTotal: roundMoney(s?.vo ?? 0),
         pendingVoCount: s?.pendingVo ?? 0,
+        attachments: contractFilesByContract.get(r.id) ?? [],
+        settlementAttachments: settlementFilesByContract.get(r.id) ?? [],
       };
     });
   };
@@ -2483,7 +2518,7 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     });
     await log(projectId, "subcontractor_contract", created.id, "created", ctx.cu.user.id, { to: "active", note: `${created.contractNo} — ${created.title}` });
     broadcast(projectId, ctx);
-    res.status(201).json({ ...created, boqItemCount: 0, boqOriginalTotal: 0, boqVariationsTotal: 0, pendingVoCount: 0 });
+    res.status(201).json({ ...created, boqItemCount: 0, boqOriginalTotal: 0, boqVariationsTotal: 0, pendingVoCount: 0, attachments: [], settlementAttachments: [] });
   }));
 
   app.patch(`${base}/subcontractor-contracts/:id`, route(async (req, res, ctx) => {
@@ -2961,6 +2996,24 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     const now = new Date();
     if (action === "settle" || action === "terminate") {
       if (row.status !== "active") return fail(409, "Only an active contract can be settled or terminated");
+      // Mandatory settlement / termination document check
+      const [{ count: settlementDocCount }] = await db
+        .select({ count: sql<number>`count(*)` })
+        .from(paymentAttachments)
+        .where(
+          and(
+            eq(paymentAttachments.entityType, "subcontractor_contract_settlement"),
+            eq(paymentAttachments.entityId, row.id),
+          ),
+        );
+      if (Number(settlementDocCount) === 0) {
+        return fail(
+          400,
+          action === "settle"
+            ? "يجب إرفاق مستند المخالصة النهائية قبل إقفال العقد"
+            : "يجب إرفاق خطاب أو مستند سحب العمل قبل إنهاء العقد",
+        );
+      }
       const nextStatus = action === "settle" ? "settled" : "terminated";
       await db.update(subcontractorContracts).set({
         status: nextStatus,
@@ -3001,6 +3054,14 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     const [cert] = await db.select({ id: paymentSubcontractorCertificates.id }).from(paymentSubcontractorCertificates).where(eq(paymentSubcontractorCertificates.contractId, row.id)).limit(1);
     const [issue] = await db.select({ id: materialIssues.id }).from(materialIssues).where(eq(materialIssues.contractId, row.id)).limit(1);
     if (cert || issue) return fail(409, "This contract has certificates or material issues linked to it and cannot be deleted");
+    await db
+      .delete(paymentAttachments)
+      .where(
+        and(
+          inArray(paymentAttachments.entityType, ["subcontractor_contract", "subcontractor_contract_settlement"]),
+          eq(paymentAttachments.entityId, row.id),
+        ),
+      );
     await db.delete(subcontractorContracts).where(eq(subcontractorContracts.id, row.id));
     await log(row.projectId, "subcontractor_contract", row.id, "deleted", ctx.cu.user.id, { note: `${row.contractNo} — ${row.title}` });
     broadcast(row.projectId, ctx);
@@ -3182,6 +3243,12 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       "Only the person who created this certificate, accounting, or a delegated IPC preparer can edit it",
     );
     if (!["draft", "rejected"].includes(row.status)) return fail(409, "Only a draft or rejected certificate can be edited");
+    if (row.contractId) {
+      const [existingCnt] = await db.select({ status: subcontractorContracts.status }).from(subcontractorContracts).where(eq(subcontractorContracts.id, row.contractId));
+      if (existingCnt && existingCnt.status !== "active") {
+        return fail(409, "Cannot edit a certificate on a settled or terminated contract");
+      }
+    }
     const d = subCertUpdateSchema.parse(req.body);
     const sub = await resolveSubcontractor(row.projectId, d.subcontractorId);
     if (sub.id !== row.subcontractorId && n(row.chargebackDeductions) > 0) return fail(409, "Remove the invoice charge-backs deducted on this certificate before changing the subcontractor");
@@ -3190,6 +3257,9 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       const [cnt] = await db.select().from(subcontractorContracts).where(eq(subcontractorContracts.id, d.contractId));
       if (!cnt || cnt.projectId !== row.projectId || cnt.subcontractorId !== sub.id) {
         return fail(400, "Selected contract does not belong to this subcontractor");
+      }
+      if (cnt.status !== "active") {
+        return fail(409, "Cannot edit or link a certificate on a settled or terminated contract");
       }
       // Strict Sequential Guard when switching or saving against a contract
       const openCert = await findOpenContractCert(cnt.id, row.id);
@@ -3307,6 +3377,12 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
           "Only the certificate preparer or accounting can submit this certificate",
         );
         if (!["draft", "rejected"].includes(from)) return fail(409, "Only a draft or rejected certificate can be submitted");
+        if (cert.contractId) {
+          const [cnt] = await db.select({ status: subcontractorContracts.status }).from(subcontractorContracts).where(eq(subcontractorContracts.id, cert.contractId));
+          if (cnt && cnt.status !== "active") {
+            return fail(409, "Cannot submit a certificate on a settled or terminated contract");
+          }
+        }
         if (!(n(cert.grossAmount) > 0)) return fail(400, "Enter the value of work for this period");
         if (!(n(cert.netPayable) > 0)) return fail(400, "The deductions exceed the amount of the certificate");
         patch = { status: "submitted", submittedAt: now, rejectReason: null };
@@ -3731,20 +3807,22 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
   }));
 
   // ---- Attachments ----
-  const entityProject = async (ctx: Ctx, type: PaymentEntityType, id: string): Promise<{ projectId: string; status: string }> => {
+  const entityProject = async (ctx: Ctx, type: AttachmentEntityType, id: string): Promise<{ projectId: string; status: string }> => {
     switch (type) {
       case "bill_request": return loadBill(ctx, id);
       case "payment_order": return loadOrder(ctx, id);
       case "fine": return loadFine(ctx, id);
       case "subcontractor_certificate": return loadSubCert(ctx, id);
-      case "subcontractor_contract": return loadSubContract(ctx, id);
+      case "subcontractor_contract":
+      case "subcontractor_contract_settlement":
+        return loadSubContract(ctx, id);
       case "chargeback": return loadChargeback(ctx, id);
     }
   };
 
   app.post(`${base}/attachments`, route(async (req, res, ctx) => {
     const data = attachmentSchema.parse(req.body);
-    const type = data.entityType as PaymentEntityType;
+    const type = data.entityType as AttachmentEntityType;
     const entity = await entityProject(ctx, type, data.entityId);
     // Files must be ones this project uploaded through the payments folder, not an arbitrary URL
     if (!data.objectPath.startsWith(`/projects/${entity.projectId}/payments/`) || data.objectPath.includes("..")) {
@@ -3752,6 +3830,27 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     }
     if ((type === "bill_request" && ["received", "cancelled"].includes(entity.status)) || (type === "subcontractor_certificate" && ["paid", "cancelled"].includes(entity.status))) {
       return fail(409, "Bills can no longer be added to this request");
+    }
+    if (type === "subcontractor_contract") {
+      if (entity.status !== "active") {
+        return fail(409, "لا يمكن إضافة مرفقات عقد لعقد تمت مخالصته أو إنهاؤه");
+      }
+      await requireSubWorkflow(
+        ctx,
+        entity.projectId,
+        "sub_contract_manage",
+        !isProjectConsultant(ctx, entity.projectId),
+        "You do not have permission to attach files to this contract",
+      );
+    }
+    if (type === "subcontractor_contract_settlement") {
+      await requireSubWorkflow(
+        ctx,
+        entity.projectId,
+        "sub_settlement_chargeback",
+        ctx.perms.canApprove || ctx.perms.isAccounting,
+        "Only a project manager, administrator, or delegated settlement approver can attach settlement documents",
+      );
     }
     if (type === "bill_request") {
       if (entity.status === "submitted") {
@@ -3782,7 +3881,9 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       size: data.size ?? null,
       uploadedBy: ctx.cu.user.id,
     }).returning();
-    await log(entity.projectId, type, data.entityId, "file_added", ctx.cu.user.id, { note: data.fileName });
+    const logEntityType: PaymentEntityType = type === "subcontractor_contract_settlement" ? "subcontractor_contract" : type;
+    const logNote = type === "subcontractor_contract_settlement" ? `[مخالصة/إقفال] ${data.fileName}` : data.fileName;
+    await log(entity.projectId, logEntityType, data.entityId, "file_added", ctx.cu.user.id, { note: logNote });
     broadcast(entity.projectId, ctx);
     res.status(201).json(row);
   }));
@@ -3790,7 +3891,7 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
   app.delete(`${base}/attachments/:id`, route(async (req, res, ctx) => {
     const [file] = await db.select().from(paymentAttachments).where(eq(paymentAttachments.id, req.params.id));
     if (!file || !ctx.projectIds.has(file.projectId)) return fail(404, "File not found");
-    const type = file.entityType as PaymentEntityType;
+    const type = file.entityType as AttachmentEntityType;
     if (file.uploadedBy !== ctx.cu.user.id && !ctx.perms.isAccounting) {
       let delegatedCanRemove = false;
       if (type === "bill_request") {
@@ -3801,6 +3902,10 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
           checkPayWorkflow(ctx, file.projectId, "pay_order_pay", ctx.perms.isAccounting),
         ]);
         delegatedCanRemove = d.allowed || p.allowed;
+      } else if (type === "subcontractor_contract") {
+        delegatedCanRemove = (await checkSubWorkflow(ctx, file.projectId, "sub_contract_manage", !isProjectConsultant(ctx, file.projectId))).allowed;
+      } else if (type === "subcontractor_contract_settlement") {
+        delegatedCanRemove = (await checkSubWorkflow(ctx, file.projectId, "sub_settlement_chargeback", ctx.perms.canApprove || ctx.perms.isAccounting)).allowed;
       }
       if (!delegatedCanRemove) return fail(403, "You can only remove files you uploaded");
     }
@@ -3808,8 +3913,27 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     if ((type === "bill_request" && ["received", "cancelled"].includes(entity.status)) || (type === "subcontractor_certificate" && ["paid", "cancelled"].includes(entity.status))) {
       return fail(409, "Files can no longer be removed from this request");
     }
+    if (type === "subcontractor_contract" && entity.status !== "active") {
+      return fail(409, "لا يمكن حذف مرفقات العقد بعد اعتماد المخالصة أو الإنهاء");
+    }
+    if (type === "subcontractor_contract_settlement" && entity.status !== "active") {
+      const [{ count }] = await db
+        .select({ count: sql<number>`count(*)` })
+        .from(paymentAttachments)
+        .where(
+          and(
+            eq(paymentAttachments.entityType, "subcontractor_contract_settlement"),
+            eq(paymentAttachments.entityId, file.entityId),
+          ),
+        );
+      if (Number(count) <= 1) {
+        return fail(409, "لا يمكن حذف آخر مرفق للمخالصة/الإقفال بعد إقفال العقد");
+      }
+    }
     await db.delete(paymentAttachments).where(eq(paymentAttachments.id, file.id));
-    await log(file.projectId, type, file.entityId, "file_removed", ctx.cu.user.id, { note: file.fileName });
+    const logEntityType: PaymentEntityType = type === "subcontractor_contract_settlement" ? "subcontractor_contract" : type;
+    const logNote = type === "subcontractor_contract_settlement" ? `[مخالصة/إقفال] ${file.fileName}` : file.fileName;
+    await log(file.projectId, logEntityType, file.entityId, "file_removed", ctx.cu.user.id, { note: logNote });
     broadcast(file.projectId, ctx);
     res.status(204).send();
   }));

@@ -22,6 +22,9 @@ export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
 export const PAYMENT_ENTITY_TYPES = ["bill_request", "payment_order", "fine", "subcontractor_certificate", "subcontractor_contract", "chargeback"] as const;
 export type PaymentEntityType = (typeof PAYMENT_ENTITY_TYPES)[number];
 
+export const ATTACHMENT_ENTITY_TYPES = [...PAYMENT_ENTITY_TYPES, "subcontractor_contract_settlement"] as const;
+export type AttachmentEntityType = (typeof ATTACHMENT_ENTITY_TYPES)[number];
+
 // مستخلصات مقاولي الباطن: raised on the project side, approved by a project manager,
 // then paid through a payment order
 export const SUB_CERT_STATUSES = ["draft", "submitted", "approved", "rejected", "paid", "cancelled"] as const;

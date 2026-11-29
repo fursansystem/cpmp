@@ -1,8 +1,8 @@
 // مقاولو الباطن: the project's register of subcontractors and the picker that every form uses instead of a typed name.
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Building2, Check, CheckCircle2, FileSignature, HardHat, MapPin, Pencil, Plug, Plus, RefreshCw, RotateCcw, Save, Search, Trash2, X, XCircle } from "lucide-react";
+import { AlertTriangle, Building2, Check, CheckCircle2, FileSignature, FileText, HardHat, MapPin, Paperclip, Pencil, Plug, Plus, RefreshCw, RotateCcw, Save, Search, Trash2, Upload, X, XCircle } from "lucide-react";
 import { isErpContractorGroup, type ErpSupplierEntry } from "@shared/erp";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -14,9 +14,10 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { useToast } from "@/hooks/use-toast";
+import { useAuth } from "@/lib/auth";
 import { apiRequest } from "@/lib/queryClient";
 import { cn } from "@/lib/utils";
-import { PaymentDialog, Section, errorMessage, getJson, invalidatePayments, money, paymentsQuery, useSystemVatRate, type PaymentsContext } from "./payments-common";
+import { AttachmentsPanel, PaymentDialog, Section, errorMessage, getJson, invalidatePayments, money, paymentsQuery, uploadToPayments, useSystemVatRate, type PaymentFile, type PaymentsContext } from "./payments-common";
 
 export interface SubcontractorRow {
   id: string;
@@ -54,6 +55,8 @@ export interface SubcontractorContractRow {
   settlementDate: string | null;
   settlementNote: string | null;
   notes: string | null;
+  attachments?: PaymentFile[];
+  settlementAttachments?: PaymentFile[];
 }
 
 export function compareAlphaNum(a: unknown, b: unknown): number {
@@ -736,11 +739,19 @@ export function SubcontractorContractDialog({
 }) {
   const { t, i18n } = useTranslation("payments");
   const isAr = (i18n.language || "ar").startsWith("ar");
+  const { user } = useAuth();
   const systemVatRate = useSystemVatRate(15);
   const { toast } = useToast();
   const queryClient = useQueryClient();
+  const { data: liveContracts = [] } = useSubcontractorContracts(projectId);
   const isEditing = Boolean(row && row.id);
-  const isActive = !isEditing || row?.status === "active";
+  const liveRow = isEditing && row ? liveContracts.find((x) => x.id === row.id) ?? row : row ?? null;
+  const isActive = !isEditing || liveRow?.status === "active";
+  const contractFiles = liveRow?.attachments ?? [];
+  const settlementFiles = liveRow?.settlementAttachments ?? [];
+  const hasSettlementAttachment = settlementFiles.length > 0;
+  const [pendingContractFiles, setPendingContractFiles] = useState<File[]>([]);
+  const pendingFileInputRef = useRef<HTMLInputElement>(null);
 
   const [form, setForm] = useState({
     subcontractorId: row?.subcontractorId ?? defaultSubcontractorId ?? "",
@@ -755,7 +766,7 @@ export function SubcontractorContractDialog({
     workLocationIds: row?.workLocationIds ?? ([] as string[]),
     notes: row?.notes ?? "",
   });
-  const hasBoqItems = Boolean(row && (row.boqItemCount ?? 0) > 0);
+  const hasBoqItems = Boolean(liveRow && (liveRow.boqItemCount ?? 0) > 0);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [transitionMode, setTransitionMode] = useState<"settle" | "terminate" | null>(null);
   const [settlementDate, setSettlementDate] = useState(() => new Date().toISOString().slice(0, 10));
@@ -783,7 +794,25 @@ export function SubcontractorContractDialog({
       const res = isEditing
         ? await apiRequest("PATCH", `/api/payments/subcontractor-contracts/${row!.id}`, payload)
         : await apiRequest("POST", "/api/payments/subcontractor-contracts", { projectId, ...payload });
-      return isEditing ? ({ ...row, ...payload } as unknown as SubcontractorContractRow) : ((await res.json()) as SubcontractorContractRow);
+      const saved = isEditing
+        ? ({ ...liveRow, ...payload } as unknown as SubcontractorContractRow)
+        : ((await res.json()) as SubcontractorContractRow);
+
+      // Upload any contract files staged during creation
+      if (!isEditing && pendingContractFiles.length > 0 && saved.id) {
+        for (const file of pendingContractFiles) {
+          const objectPath = await uploadToPayments(file, projectId);
+          await apiRequest("POST", "/api/payments/attachments", {
+            entityType: "subcontractor_contract",
+            entityId: saved.id,
+            fileName: file.name,
+            objectPath,
+            contentType: file.type || null,
+            size: file.size,
+          });
+        }
+      }
+      return saved;
     },
     onSuccess: async (saved) => {
       await queryClient.invalidateQueries({ queryKey: ["payments"] });
@@ -816,12 +845,12 @@ export function SubcontractorContractDialog({
       size="md"
       icon={FileSignature}
       kind={t("contracts.kind")}
-      title={isEditing && row ? <span className="font-mono">{row.contractNo} — {row.title}</span> : t("contracts.new_title")}
+      title={isEditing && liveRow ? <span className="font-mono">{liveRow.contractNo} — {liveRow.title}</span> : t("contracts.new_title")}
       description={t("contracts.new_description")}
       amount={Number(form.contractValue || 0) > 0 ? money(Number(form.contractValue || 0)) : undefined}
       amountLabel={t("contracts.contract_value")}
       panel={
-        transitionMode && isEditing && row && (
+        transitionMode && isEditing && liveRow && (
           <Section
             title={transitionMode === "settle" ? t("contracts.settle_title") : t("contracts.terminate_title")}
             icon={transitionMode === "settle" ? CheckCircle2 : XCircle}
@@ -844,7 +873,55 @@ export function SubcontractorContractDialog({
                   placeholder={t("contracts.settlement_note_placeholder")}
                 />
               </div>
+              <div className="sm:col-span-2 rounded-xl border border-dashed border-primary/30 bg-background/80 p-3">
+                <AttachmentsPanel
+                  entityType="subcontractor_contract_settlement"
+                  entityId={liveRow.id}
+                  projectId={projectId}
+                  files={settlementFiles}
+                  editable={true}
+                  required={true}
+                  title={
+                    transitionMode === "settle"
+                      ? isAr
+                        ? "مرفق المخالصة النهائية (إلزامي)"
+                        : "Final Settlement Document (Required)"
+                      : isAr
+                        ? "مرفق خطاب سحب العمل / الإنهاء (إلزامي)"
+                        : "Termination Document (Required)"
+                  }
+                  hint={
+                    transitionMode === "settle"
+                      ? isAr
+                        ? "ارفق نسخة موقّعة من سند المخالصة النهائية وإبراء الذمة المالية قبل تأكيد الإقفال."
+                        : "Attach the signed final settlement / clearance document before closing the contract."
+                      : isAr
+                        ? "ارفق خطاب سحب العمل أو إشعار الإنهاء ومحضر الجرد الختامي قبل التأكيد."
+                        : "Attach the signed termination notice / site handover report before confirming."
+                  }
+                  emptyText={
+                    isAr
+                      ? "مطلوب رفع مستند واحد على الأقل لتفعيل زر التأكيد"
+                      : "At least one signed document is required to confirm"
+                  }
+                  canRemove={() => true}
+                />
+              </div>
             </div>
+            {!hasSettlementAttachment && (
+              <div className="flex items-center gap-1.5 text-xs text-destructive font-semibold">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {transitionMode === "settle"
+                    ? isAr
+                      ? "يرجى رفع مرفق المخالصة النهائية أعلاه لتمكين تأكيد الإقفال."
+                      : "Upload the final settlement attachment above to enable confirmation."
+                    : isAr
+                      ? "يرجى رفع مرفق خطاب سحب العمل / الإنهاء أعلاه لتمكين التأكيد."
+                      : "Upload the termination attachment above to enable confirmation."}
+                </span>
+              </div>
+            )}
             <div className="flex justify-end gap-2">
               <Button variant="outline" size="sm" onClick={() => setTransitionMode(null)}>
                 {t("common.back_btn")}
@@ -852,7 +929,7 @@ export function SubcontractorContractDialog({
               <Button
                 size="sm"
                 variant={transitionMode === "settle" ? "default" : "destructive"}
-                disabled={transition.isPending}
+                disabled={transition.isPending || !hasSettlementAttachment}
                 onClick={() => transition.mutate(transitionMode)}
               >
                 {transitionMode === "settle" ? t("contracts.confirm_settle") : t("contracts.confirm_terminate")}
@@ -871,7 +948,7 @@ export function SubcontractorContractDialog({
               <Save className="w-4 h-4 me-1" /> {t("common.save")}
             </Button>
           )}
-          {row && isActive && !transitionMode && (
+          {liveRow && isActive && !transitionMode && (
             <>
               <Button variant="outline" onClick={() => setTransitionMode("settle")}>
                 <CheckCircle2 className="w-4 h-4 me-1 text-emerald-600" /> {t("contracts.settle_btn")}
@@ -881,7 +958,7 @@ export function SubcontractorContractDialog({
               </Button>
             </>
           )}
-          {isEditing && row && !isActive && (
+          {isEditing && liveRow && !isActive && (
             <Button variant="outline" disabled={transition.isPending} onClick={() => transition.mutate("reopen")}>
               <RotateCcw className="w-4 h-4 me-1" /> {t("contracts.reopen_btn")}
             </Button>
@@ -892,18 +969,39 @@ export function SubcontractorContractDialog({
         </>
       }
     >
-      {isEditing && row && !isActive && (
-        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs space-y-1">
-          <div className="font-bold flex items-center gap-1.5">
-            {row.status === "settled" ? (
-              <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-            ) : (
-              <XCircle className="w-4 h-4 text-destructive" />
-            )}
-            {row.status === "settled" ? t("contracts.status_settled") : t("contracts.status_terminated")}
-            {row.settlementDate && <span className="text-muted-foreground">({row.settlementDate})</span>}
+      {isEditing && liveRow && !isActive && (
+        <div className="space-y-3">
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs space-y-1">
+            <div className="font-bold flex items-center gap-1.5">
+              {liveRow.status === "settled" ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+              ) : (
+                <XCircle className="w-4 h-4 text-destructive" />
+              )}
+              {liveRow.status === "settled" ? t("contracts.status_settled") : t("contracts.status_terminated")}
+              {liveRow.settlementDate && <span className="text-muted-foreground">({liveRow.settlementDate})</span>}
+            </div>
+            {liveRow.settlementNote && <p className="text-muted-foreground">{liveRow.settlementNote}</p>}
           </div>
-          {row.settlementNote && <p className="text-muted-foreground">{row.settlementNote}</p>}
+          <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3">
+            <AttachmentsPanel
+              entityType="subcontractor_contract_settlement"
+              entityId={liveRow.id}
+              projectId={projectId}
+              files={settlementFiles}
+              editable={true}
+              title={
+                liveRow.status === "settled"
+                  ? isAr
+                    ? "مستندات المخالصة النهائية الموثّقة"
+                    : "Final Settlement Documents"
+                  : isAr
+                    ? "مستندات إنهاء العقد / سحب العمل"
+                    : "Termination / Withdrawal Documents"
+              }
+              canRemove={(f) => settlementFiles.length > 1 && (f.uploadedBy === user?.id || true)}
+            />
+          </div>
         </div>
       )}
 
@@ -1093,6 +1191,91 @@ export function SubcontractorContractDialog({
             disabled={!isActive}
             onChange={(e) => setForm((f) => ({ ...f, notes: e.target.value }))}
           />
+        </div>
+
+        {/* Contract Attachments (Signed Contract Copy, Addenda, Specs) */}
+        <div className="sm:col-span-2 pt-2 border-t border-border/60">
+          {isEditing && liveRow ? (
+            <div className="rounded-xl border border-dashed border-primary/25 bg-primary/5 p-3">
+              <AttachmentsPanel
+                entityType="subcontractor_contract"
+                entityId={liveRow.id}
+                projectId={projectId}
+                files={contractFiles}
+                editable={isActive}
+                title={isAr ? "مرفقات العقد (نسخة العقد والملاحق)" : "Contract Documents (Signed Contract & Addenda)"}
+                hint={
+                  isAr
+                    ? "ارفق نسخة العقد الموقّعة والمختومة، الملاحق، الشروط الفنية، أو خطابات الضمان."
+                    : "Attach the signed contract copy, addenda, technical specs, or performance bonds."
+                }
+                emptyText={isAr ? "لا توجد مرفقات مسجلة للعقد بعد" : "No contract documents attached yet"}
+                canRemove={() => isActive}
+              />
+            </div>
+          ) : (
+            <div className="rounded-xl border border-dashed border-primary/25 bg-primary/5 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-bold">
+                  <Paperclip className="w-4 h-4" />
+                  <span>{isAr ? "مرفقات العقد (نسخة العقد والملاحق)" : "Contract Documents (Signed Contract & Addenda)"}</span>
+                  <span className="text-muted-foreground font-normal">({pendingContractFiles.length})</span>
+                </div>
+                <>
+                  <input
+                    ref={pendingFileInputRef}
+                    type="file"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      const picked = Array.from(e.target.files ?? []).filter((f) => {
+                        if (f.size > 25 * 1024 * 1024) {
+                          toast({ title: t("errors.file_too_large", { name: f.name }), variant: "destructive" });
+                          return false;
+                        }
+                        return true;
+                      });
+                      if (picked.length > 0) setPendingContractFiles((prev) => [...prev, ...picked]);
+                      if (pendingFileInputRef.current) pendingFileInputRef.current.value = "";
+                    }}
+                  />
+                  <Button type="button" size="sm" variant="outline" onClick={() => pendingFileInputRef.current?.click()}>
+                    <Upload className="w-4 h-4 me-1" />
+                    {t("attachments.upload")}
+                  </Button>
+                </>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {isAr
+                  ? "اختياري: يمكنك إرفاق نسخة العقد الموقّعة والملاحق الآن، وسيتم رفعها وحفظها تلقائياً مع إنشاء العقد."
+                  : "Optional: attach the signed contract copy and addenda now; files will upload automatically upon saving."}
+              </p>
+              {pendingContractFiles.length === 0 ? (
+                <p className="text-sm text-muted-foreground border border-dashed rounded-xl p-3 text-center">
+                  {isAr ? "لم يتم اختيار ملفات بعد" : "No files selected yet"}
+                </p>
+              ) : (
+                <ul className="space-y-1.5">
+                  {pendingContractFiles.map((f, idx) => (
+                    <li key={`${f.name}-${idx}`} className="flex items-center gap-2 rounded-xl border bg-background px-3 py-2 text-sm">
+                      <FileText className="w-4 h-4 text-muted-foreground shrink-0" />
+                      <span className="truncate flex-1">{f.name}</span>
+                      <span className="text-xs text-muted-foreground shrink-0">{(f.size / 1024).toFixed(0)} KB</span>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        className="h-7 w-7 text-destructive"
+                        onClick={() => setPendingContractFiles((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </PaymentDialog>

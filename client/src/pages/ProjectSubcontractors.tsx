@@ -17,6 +17,7 @@ import {
   HardHat,
   History,
   PackageOpen,
+  Paperclip,
   Pencil,
   Phone,
   Plus,
@@ -51,6 +52,7 @@ import {
   errorMessage,
   invalidatePayments,
   paymentsQuery,
+  AttachmentsPanel,
   StatusBadge,
   LatestActivity,
   type PaymentsContext,
@@ -1123,6 +1125,12 @@ export default function ProjectSubcontractors() {
                           <PackageOpen className="w-4 h-4 text-muted-foreground" />
                           <span>{contractIssues.length} {isAr ? "سند صرف" : "issues"}</span>
                         </span>
+                        {((c.attachments?.length ?? 0) + (c.settlementAttachments?.length ?? 0)) > 0 && (
+                          <span className="flex items-center gap-1 text-primary font-semibold">
+                            <Paperclip className="w-3.5 h-3.5" />
+                            <span>{(c.attachments?.length ?? 0) + (c.settlementAttachments?.length ?? 0)}</span>
+                          </span>
+                        )}
                       </div>
 
                       {/* Buildings & Units Coverage (Compact Summary Only) */}
@@ -1484,17 +1492,19 @@ export default function ProjectSubcontractors() {
                       <span>{c.status === "active" ? (isAr ? "مخالصة / تعديل العقد" : "Clearance / Edit") : (isAr ? "تعديل العقد" : "Edit Contract")}</span>
                     </Button>
 
-                    <Button
-                      size="sm"
-                      className="rounded-xl gap-1.5 text-xs font-bold"
-                      onClick={() => {
-                        navigate(`/payments/certificates/new?project=${projectId}&subcontractor=${c.subcontractorId}&contract=${c.id}`);
-                        setSelectedContract(null);
-                      }}
-                    >
-                      <Receipt className="w-4 h-4" />
-                      <span>{isAr ? "مستخلص جديد" : "New Certificate"}</span>
-                    </Button>
+                    {c.status === "active" && (
+                      <Button
+                        size="sm"
+                        className="rounded-xl gap-1.5 text-xs font-bold"
+                        onClick={() => {
+                          navigate(`/payments/certificates/new?project=${projectId}&subcontractor=${c.subcontractorId}&contract=${c.id}`);
+                          setSelectedContract(null);
+                        }}
+                      >
+                        <Receipt className="w-4 h-4" />
+                        <span>{isAr ? "مستخلص جديد" : "New Certificate"}</span>
+                      </Button>
+                    )}
 
                     {canManageContract && (
                       <Button
@@ -1595,6 +1605,14 @@ export default function ProjectSubcontractors() {
                     </TabsTrigger>
                   )}
 
+                  <TabsTrigger value="documents" className="text-xs rounded-lg gap-1.5">
+                    <Paperclip className="w-3.5 h-3.5 text-primary" />
+                    {isAr ? "المرفقات والوثائق" : "Documents"}
+                    <Badge variant="secondary" className="ms-1 text-[10px] px-1 h-4">
+                      {(c.attachments?.length ?? 0) + (c.settlementAttachments?.length ?? 0)}
+                    </Badge>
+                  </TabsTrigger>
+
                   <TabsTrigger value="audit" className="text-xs rounded-lg gap-1.5">
                     <History className="w-3.5 h-3.5" />
                     {isAr ? "سجل التدقيق والمتابعة" : "Audit Log"}
@@ -1604,6 +1622,76 @@ export default function ProjectSubcontractors() {
                 {/* Sub-tab 0: Contract BOQ */}
                 <TabsContent value="boq" className="space-y-3 min-w-0 w-full">
                   <ContractBoqEditor contractId={c.id} readOnly={!contractManageAccess.allowed} />
+                </TabsContent>
+
+                {/* Sub-tab 4.5: Contract & Settlement Documents */}
+                <TabsContent value="documents" className="space-y-4">
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <div className="rounded-2xl border border-primary/20 bg-primary/[0.03] p-4">
+                      <AttachmentsPanel
+                        entityType="subcontractor_contract"
+                        entityId={c.id}
+                        projectId={projectId || c.projectId}
+                        files={c.attachments ?? []}
+                        editable={c.status === "active" && contractManageAccess.allowed}
+                        title={isAr ? "مرفقات العقد (نسخة العقد والملاحق)" : "Contract Documents (Signed Contract & Addenda)"}
+                        hint={
+                          isAr
+                            ? "نسخة العقد الموقّعة والمختومة، الملاحق، الشروط الفنية، وخطابات الضمان (تُقفل ضد التعديل بعد المخالصة)."
+                            : "Signed contract copy, addenda, technical specs, and performance bonds (locked after settlement)."
+                        }
+                        emptyText={isAr ? "لا توجد مرفقات مسجلة للعقد بعد" : "No contract documents attached yet"}
+                        canRemove={(f) => c.status === "active" && (f.uploadedBy === user?.id || contractManageAccess.allowed)}
+                      />
+                    </div>
+
+                    <div
+                      className={cn(
+                        "rounded-2xl border p-4",
+                        c.status === "settled"
+                          ? "border-emerald-500/30 bg-emerald-500/[0.04]"
+                          : c.status === "terminated"
+                            ? "border-rose-500/30 bg-rose-500/[0.04]"
+                            : "border-border/70 bg-muted/20",
+                      )}
+                    >
+                      <AttachmentsPanel
+                        entityType="subcontractor_contract_settlement"
+                        entityId={c.id}
+                        projectId={projectId || c.projectId}
+                        files={c.settlementAttachments ?? []}
+                        editable={settlementAccess.allowed}
+                        title={
+                          c.status === "terminated"
+                            ? isAr
+                              ? "مرفقات إنهاء العقد / سحب العمل"
+                              : "Termination / Withdrawal Documents"
+                            : isAr
+                              ? "مرفقات المخالصة النهائية وإبراء الذمة"
+                              : "Final Settlement & Clearance Documents"
+                        }
+                        hint={
+                          c.status === "active"
+                            ? isAr
+                              ? "مستند المخالصة النهائية الموقّع أو خطاب سحب العمل (إلزامي قبل إقفال العقد)."
+                              : "Signed final settlement / termination document (mandatory before closing the contract)."
+                            : isAr
+                              ? "مستندات الإقفال الموثّقة (لا يمكن حذف آخر مرفق بعد إقفال العقد)."
+                              : "Official closure archive (the last settlement document cannot be deleted once closed)."
+                        }
+                        emptyText={
+                          isAr
+                            ? "لم يتم رفع مستند مخالصة أو سحب عمل بعد"
+                            : "No settlement or termination document uploaded yet"
+                        }
+                        canRemove={(f) =>
+                          settlementAccess.allowed &&
+                          (c.status === "active" || (c.settlementAttachments?.length ?? 0) > 1) &&
+                          (f.uploadedBy === user?.id || settlementAccess.allowed)
+                        }
+                      />
+                    </div>
+                  </div>
                 </TabsContent>
 
                 {/* Sub-tab 5: Contract Workflow & Audit Log */}

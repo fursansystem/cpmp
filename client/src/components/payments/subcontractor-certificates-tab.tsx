@@ -395,10 +395,10 @@ export function SubCertDialog({ ctx, defaultProjectId, row, defaultSubcontractor
         <>
           {/* The step this certificate is waiting for comes first */}
           {editable && (
-            <Button disabled={save.isPending || !projectId || !form.subcontractorId} onClick={() => save.mutate()}><Save className="w-4 h-4 me-1" /> {t("common.save")}</Button>
+            <Button disabled={save.isPending || !projectId || !form.subcontractorId || Boolean(selectedContract && selectedContract.status !== "active")} onClick={() => save.mutate()}><Save className="w-4 h-4 me-1" /> {t("common.save")}</Button>
           )}
           {row && editable && (
-            <Button variant="outline" disabled={act.isPending || save.isPending || saveAndSubmit.isPending} onClick={() => saveAndSubmit.mutate()}><Send className="w-4 h-4 me-1" /> {t("certificates.send_for_approval")}</Button>
+            <Button variant="outline" disabled={act.isPending || save.isPending || saveAndSubmit.isPending || Boolean(selectedContract && selectedContract.status !== "active")} onClick={() => saveAndSubmit.mutate()}><Send className="w-4 h-4 me-1" /> {t("certificates.send_for_approval")}</Button>
           )}
           {row?.status === "submitted" && getProjectPayPerms(ctx, row.projectId).subCertApprove && (
             <>
