@@ -61,7 +61,23 @@ import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { db } from "./db";
 import { inArray, eq, and, sql, or, isNotNull, isNull, desc, notInArray, gte, lte } from "drizzle-orm";
-import { requests, requestRevisions, requestWorkLocations, requestPurposes, workListActivities, workListChapters, workListDivisions, workLevels, requestWorkLevels, projectFolders, requestDeliveries, deliveries, deliveryItems, suppliers, requestSuppliers, materials, documents, requestDocuments, requestAttachments, requestTypes, users, snagLists } from "@shared/schema";
+import { requests, requestRevisions, requestWorkLocations, requestPurposes, workListActivities, workListChapters, workListDivisions, workLevels, requestWorkLevels, projectFolders, requestDeliveries, deliveries, deliveryItems, suppliers, requestSuppliers, supplierAttachments, materials, materialAttachments, quotations, documents, requestDocuments, requestAttachments, requestTypes, users, snagLists } from "@shared/schema";
+import {
+  ensureDocumentsMetadataColumn,
+  ensureFolderPath,
+  archiveAttachmentToProjectStorage,
+  attachUsageToDocument,
+  removeUsageFromProjectStorage,
+  backfillProjectStorageArchive,
+} from "./storage-archive-service";
+import {
+  DOCUMENT_TYPE_INFO,
+  DOCUMENT_TYPES,
+  getDocumentMetadata,
+  isDocumentLocked,
+  isImageAttachment,
+  type DocumentTypeKey,
+} from "@shared/document-metadata";
 import { Resend } from "resend";
 import { registerProgressMatrixRoutes } from "./progress-matrix-routes";
 import { registerPaymentsRoutes } from "./payments-routes";
@@ -523,8 +539,9 @@ async function initializeWorkflows(storage: IStorage) {
 }
 
 export async function registerRoutes(app: Express): Promise<Server> {
-  // Initialize workflows on startup
+  // Initialize workflows & ensure Project Storage metadata column on startup
   initializeWorkflows(storage);
+  void ensureDocumentsMetadataColumn();
 
   // Error handling helper
   const handleError = (res: any, error: unknown) => {
@@ -616,6 +633,25 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       const result = await storage.createDeliveryWithItems(validatedDelivery, validatedItems);
+      if (validatedDelivery.deliveryNoteId) {
+        const deliveryId = (result as any)?.delivery?.id ?? (result as any)?.id ?? validatedDelivery.projectId;
+        await attachUsageToDocument(
+          validatedDelivery.deliveryNoteId,
+          {
+            docType: "delivery_note",
+            entityType: "delivery",
+            entityId: deliveryId,
+            entityRef: validatedDelivery.shipmentNumber || validatedDelivery.deliveryInvoiceNumber || null,
+            partyType: validatedDelivery.supplier ? "supplier" : null,
+            partyId: validatedDelivery.supplierId ?? null,
+            partyName: validatedDelivery.supplier || null,
+            linkUrl: `/projects/${validatedDelivery.projectId}/deliveries`,
+            sourceTable: "deliveries",
+            sourceId: deliveryId,
+          },
+          { actorUserId: ctx.currentUser.user.id },
+        );
+      }
       res.status(201).json(result);
     } catch (error) {
       console.error("[API] Bulk delivery error:", error);
@@ -631,13 +667,29 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const validatedDelivery = updateDeliverySchema.parse(deliveryData);
       // Items are optional in PATCH, if provided we update them
-      if (items && Array.isArray(items)) {
-        const result = await storage.updateDeliveryWithItems(req.params.id, validatedDelivery, items);
-        res.json(result);
-      } else {
-        const result = await storage.updateDelivery(req.params.id, validatedDelivery);
-        res.json(result);
+      const result =
+        items && Array.isArray(items)
+          ? await storage.updateDeliveryWithItems(req.params.id, validatedDelivery, items)
+          : await storage.updateDelivery(req.params.id, validatedDelivery);
+      const updatedDelivery = (result as any)?.delivery ?? result;
+      if (validatedDelivery.deliveryNoteId && updatedDelivery?.projectId) {
+        await attachUsageToDocument(
+          validatedDelivery.deliveryNoteId,
+          {
+            docType: "delivery_note",
+            entityType: "delivery",
+            entityId: updatedDelivery.id || req.params.id,
+            entityRef: updatedDelivery.shipmentNumber || updatedDelivery.deliveryInvoiceNumber || null,
+            partyType: updatedDelivery.supplier ? "supplier" : null,
+            partyId: updatedDelivery.supplierId ?? null,
+            partyName: updatedDelivery.supplier || null,
+            linkUrl: `/projects/${updatedDelivery.projectId}/deliveries`,
+            sourceTable: "deliveries",
+            sourceId: updatedDelivery.id || req.params.id,
+          },
+        );
       }
+      res.json(result);
     } catch (error) {
       handleError(res, error);
     }
@@ -2022,21 +2074,37 @@ export async function registerRoutes(app: Express): Promise<Server> {
           ? (objectKey.startsWith('/') ? `${R2_PUBLIC_BASE_URL}${objectKey}` : `${R2_PUBLIC_BASE_URL}/${objectKey}`)
           : 'URL not available');
 
+      const user = req.user as User;
       let folderId: string | null = null;
+      let initialMetadata: any = {};
+      let initialTags: string[] = [];
       if (category === "snag list") {
-        const folders = await storage.getProjectFolders(projectId);
-        const snagListFolder = folders.find(f => f.name.toLowerCase() === "snag list");
-        if (snagListFolder) {
-          folderId = snagListFolder.id;
-        } else {
-          const user = req.user as User;
-          const newFolder = await storage.createProjectFolder({
-            projectId,
-            name: "Snag List",
-            createdBy: user.id,
-          });
-          folderId = newFolder.id;
-        }
+        const ensured = await ensureFolderPath(
+          projectId,
+          DOCUMENT_TYPE_INFO.snag_photo.folderPath,
+          user.id,
+        );
+        folderId = ensured.folderId;
+        initialMetadata = {
+          origin: {
+            module: "engineering",
+            docType: "snag_photo",
+            folderPath: DOCUMENT_TYPE_INFO.snag_photo.folderPath,
+            autoManaged: true,
+          },
+          usages: [
+            {
+              module: "engineering",
+              docType: "snag_photo",
+              entityType: "snag_item",
+              entityId: projectId,
+              entityRef: "Snag List",
+              linkUrl: `/projects/${projectId}/snag-list`,
+              addedAt: new Date().toISOString(),
+            },
+          ],
+        };
+        initialTags = [DOCUMENT_TYPE_INFO.snag_photo.labelAr];
       }
 
       const savedDoc = await storage.createDocument({
@@ -2049,6 +2117,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
         fileData: objectKey.startsWith('/') ? objectKey : `/${objectKey}`,
         fileUrl: objectKey,
         fileName: objectKey.split('/').pop() || objectKey,
+        uploadedBy: user.id,
+        tags: initialTags,
+        metadata: initialMetadata,
       });
 
       res.json({ success: true, document: savedDoc });
@@ -2183,6 +2254,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.get("/api/projects/:projectId/storage", async (req, res) => {
     try {
+      await ensureDocumentsMetadataColumn();
       const { projectId } = req.params;
       const project = await storage.getProject(projectId);
       const userContext = await getCurrentUserWithOrg(req);
@@ -2193,44 +2265,51 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(403).json({ error: "Access denied: Consultant members are not authorized to view project storage." });
       }
 
-      console.log(`[Storage API] Request for Project ID: "${projectId}"`);
-      console.log(`[Storage API] Project found in DB: ${Boolean(project)}`);
-
       const folders = await storage.getProjectFolders(projectId);
       const projectDocs = (await storage.getDocumentsByProject(projectId)).map(d => ({ ...d, sourceType: 'project' as const }));
       const requestDocs = (await storage.getRequestDocumentsByProject(projectId)).map(d => ({ ...d, sourceType: 'request' as const }));
 
-      console.log(`[Storage API] Project: ${projectId}`);
-      console.log(`[Storage API] Folders: ${folders.length}`);
-      console.log(`[Storage API] Project Docs: ${projectDocs.length}`);
-      console.log(`[Storage API] Request Docs: ${requestDocs.length}`);
-
-      // Combine and filter duplicates by filename
-      const allDocsMap = new Map<string, any>();
-
-      // 1. Process project docs first (they take priority)
-      projectDocs.forEach(doc => {
-        const key = (doc.fileName || doc.name).toLowerCase();
-        allDocsMap.set(key, doc);
-      });
-
-      // 2. Add request docs only if they don't overwrite a project doc
-      requestDocs.forEach(rd => {
-        const key = (rd.fileName || (rd as any).name || "").toLowerCase();
-        if (!key) return;
-
-        if (!allDocsMap.has(key)) {
-          allDocsMap.set(key, rd);
-        } else {
-          const existing = allDocsMap.get(key);
-          // If we have multiple request docs with same name, keep the one with higher ID (proxy for newer)
-          if (existing.sourceType === 'request' && rd.id.localeCompare(existing.id) > 0) {
-            allDocsMap.set(key, rd);
-          }
+      const normalizePathKey = (raw?: string | null): string => {
+        if (!raw) return "";
+        let s = String(raw).trim();
+        if (R2_PUBLIC_BASE_URL && s.startsWith(R2_PUBLIC_BASE_URL)) {
+          s = s.slice(R2_PUBLIC_BASE_URL.length);
         }
-      });
+        return s.replace(/^\/+/, "").toLowerCase();
+      };
 
-      const allDocs = Array.from(allDocsMap.values());
+      // Keep ALL projectDocs keyed by their unique document id so same-named files
+      // in different folders/contracts (e.g. "contract.pdf") never hide each other.
+      const projectDocIds = new Set<string>();
+      const projectDocPaths = new Set<string>();
+      const allDocs: any[] = [];
+
+      for (const doc of projectDocs) {
+        projectDocIds.add(doc.id);
+        const p1 = normalizePathKey(doc.fileData);
+        const p2 = normalizePathKey(doc.fileUrl);
+        if (p1) projectDocPaths.add(p1);
+        if (p2) projectDocPaths.add(p2);
+        allDocs.push(doc);
+      }
+
+      // Only include legacy/standalone requestDocs that aren't already mirrored/linked in `documents`.
+      const seenStandaloneRequestKeys = new Set<string>();
+      for (const rd of requestDocs) {
+        if (rd.projectDocumentId && projectDocIds.has(rd.projectDocumentId)) {
+          continue;
+        }
+        const urlKey = normalizePathKey(rd.fileUrl);
+        if (urlKey && projectDocPaths.has(urlKey)) {
+          continue;
+        }
+        const dedupeKey = urlKey || `reqdoc:${rd.id}`;
+        if (seenStandaloneRequestKeys.has(dedupeKey)) {
+          continue;
+        }
+        seenStandaloneRequestKeys.add(dedupeKey);
+        allDocs.push(rd);
+      }
 
       const standaloneRequestDocs = allDocs.filter(d => d.sourceType === 'request' && !d.folderId);
       if (standaloneRequestDocs.length > 0) {
@@ -2281,6 +2360,86 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // Ensures and returns the standard bilingual folder for a given DocumentTypeKey
+  app.get("/api/projects/:projectId/storage-folder/:docType", async (req, res) => {
+    try {
+      const currentUser = await getCurrentUserWithOrg(req);
+      if (!currentUser) {
+        return res.status(401).json({ error: "Authentication required" });
+      }
+      const { projectId, docType } = req.params;
+      if (!(DOCUMENT_TYPES as readonly string[]).includes(docType)) {
+        return res.status(400).json({ error: `Invalid document type: ${docType}` });
+      }
+      const info = DOCUMENT_TYPE_INFO[docType as DocumentTypeKey];
+      if (!info.folderPath.length) {
+        return res.json({ id: null, name: null, folderPath: [] });
+      }
+      const { folderId } = await ensureFolderPath(projectId, info.folderPath, currentUser.user.id);
+      if (!folderId) {
+        return res.status(500).json({ error: "Could not initialize target folder" });
+      }
+      const [folder] = await db.select().from(projectFolders).where(eq(projectFolders.id, folderId));
+      res.json(folder ?? { id: folderId, folderPath: info.folderPath });
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  // One-click idempotent sync & optional reorganization of legacy attachments into Project Storage
+  app.post("/api/projects/:projectId/storage/sync-archive", async (req, res) => {
+    try {
+      const currentUser = await getCurrentUserWithOrg(req);
+      if (!currentUser) {
+        return res.status(401).json({ error: "Authentication required" });
+      }
+      const { projectId } = req.params;
+      const project = await storage.getProject(projectId);
+      if (!project) {
+        return res.status(404).json({ error: "Project not found" });
+      }
+      if (currentUser.user.role !== "super_admin" && project.consultantId === currentUser.orgId) {
+        return res.status(403).json({ error: "Access denied for consultant members" });
+      }
+
+      const isRoleAllowed =
+        currentUser.user.role === "super_admin" ||
+        currentUser.user.role === "org_admin" ||
+        currentUser.user.role === "developer_admin" ||
+        Boolean((currentUser.user as any).isAdmin);
+
+      let isPositionAllowed = false;
+      if (!isRoleAllowed) {
+        const userPositions: string[] = Array.isArray((currentUser.user as any).positions)
+          ? (currentUser.user as any).positions
+          : [];
+        isPositionAllowed = userPositions.some((p) => {
+          const pos = String(p).toLowerCase();
+          return (
+            pos.includes("project manager") ||
+            pos.includes("document controller") ||
+            pos.includes("مدير المشروع") ||
+            pos.includes("مراقب المستندات")
+          );
+        });
+      }
+
+      if (!isRoleAllowed && !isPositionAllowed) {
+        return res.status(403).json({
+          error: "تنظيم ومزامنة الأرشيف متاح فقط لمدير المشروع أو مراقب المستندات أو المسؤولين.",
+        });
+      }
+
+      const reorganizeExisting = Boolean(req.body?.reorganizeExisting);
+      const summary = await backfillProjectStorageArchive(projectId, currentUser.user.id, {
+        reorganizeExisting,
+      });
+      res.json({ success: true, ...summary });
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
   // Storage Object Proxy - Handles direct links to objects by redirecting to storage provider
   // This prevents the SPA from catching these URLs and showing "404 Page Not Found"
   // Narrowed to only match paths with file extensions (e.g., .pdf, .jpg) to avoid clashing with project pages
@@ -2314,7 +2473,52 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.patch("/api/documents/:id", async (req, res) => {
     try {
-      const validatedData = updateDocumentSchema.parse(req.body);
+      await ensureDocumentsMetadataColumn();
+      const { docType, autoMoveFolder, ...restBody } = req.body ?? {};
+      const validatedData = updateDocumentSchema.parse(restBody);
+
+      if (docType && (DOCUMENT_TYPES as readonly string[]).includes(docType)) {
+        const existing = await storage.getDocument(req.params.id);
+        if (!existing) {
+          return res.status(404).json({ error: "Document not found" });
+        }
+        const info = DOCUMENT_TYPE_INFO[docType as DocumentTypeKey];
+        const currentMeta = getDocumentMetadata(existing.metadata);
+        const nextMeta = {
+          ...currentMeta,
+          origin: {
+            module: info.module,
+            docType: docType as DocumentTypeKey,
+            folderPath: info.folderPath,
+            autoManaged: currentMeta.origin?.autoManaged ?? false,
+            sourceTable: currentMeta.origin?.sourceTable ?? null,
+            sourceId: currentMeta.origin?.sourceId ?? null,
+          },
+          usages: currentMeta.usages ?? [],
+        };
+        (validatedData as any).metadata = nextMeta;
+
+        if (!validatedData.category || validatedData.category === "general") {
+          validatedData.category = info.category;
+        }
+        const mergedTags = Array.from(
+          new Set([...(validatedData.tags ?? existing.tags ?? []), info.labelAr].filter(Boolean)),
+        );
+        validatedData.tags = mergedTags;
+
+        if (autoMoveFolder && info.folderPath.length > 0) {
+          const currentUser = await getCurrentUserWithOrg(req);
+          const ensured = await ensureFolderPath(
+            existing.projectId,
+            info.folderPath,
+            currentUser?.user.id ?? existing.uploadedBy,
+          );
+          if (ensured.folderId) {
+            validatedData.folderId = ensured.folderId;
+          }
+        }
+      }
+
       const doc = await storage.updateDocument(req.params.id, validatedData);
       res.json(doc);
     } catch (error) {
@@ -2338,6 +2542,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (!currentUser || currentUser.user.role !== 'super_admin') {
         return res.status(403).json({ error: "Only super admins can delete storage items" });
       }
+      const existing = await storage.getDocument(req.params.id);
+      if (existing && isDocumentLocked(existing)) {
+        return res.status(409).json({
+          error: "هذا المستند مؤرشف ومقفل لأنه مرتبط بعقد مغلق أو سجل مالي معتمد ولا يمكن حذفه.",
+        });
+      }
       await storage.deleteDocument(req.params.id);
       res.status(204).send();
     } catch (error) {
@@ -2352,7 +2562,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(403).json({ error: "Only super admins can delete storage items" });
       }
       const { documentIds, folderIds } = req.body;
-      if (Array.isArray(documentIds)) {
+      if (Array.isArray(documentIds) && documentIds.length > 0) {
+        const docsToDelete = await db.select().from(documents).where(inArray(documents.id, documentIds));
+        const lockedDoc = docsToDelete.find((d) => isDocumentLocked(d));
+        if (lockedDoc) {
+          return res.status(409).json({
+            error: `لا يمكن حذف المستند "${lockedDoc.name}" لأنه مؤرشف ومقفل ضمن عقد مغلق أو سجل مالي معتمد.`,
+          });
+        }
         await storage.bulkDeleteDocuments(documentIds);
       }
       if (Array.isArray(folderIds)) {
@@ -3151,10 +3368,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   };
 
-  // Delivery notes all land in one folder so they are findable in project storage
-  // instead of scattered wherever each uploader happened to be. Created on first use.
-  const DELIVERY_NOTE_FOLDER = "Delivery Note";
-
+  // Delivery notes land in the unified bilingual Procurement / Delivery Notes folder.
   app.get("/api/projects/:projectId/delivery-note-folder", async (req, res) => {
     try {
       const currentUser = await getCurrentUserWithOrg(req);
@@ -3162,31 +3376,20 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(401).json({ error: "Authentication required" });
       }
       const projectId = req.params.projectId;
-
-      const [existing] = await db
+      const { folderId } = await ensureFolderPath(
+        projectId,
+        DOCUMENT_TYPE_INFO.delivery_note.folderPath,
+        currentUser.user.id,
+      );
+      if (!folderId) {
+        return res.status(500).json({ error: "Could not initialize delivery note folder" });
+      }
+      const [folder] = await db
         .select()
         .from(projectFolders)
-        .where(
-          and(
-            eq(projectFolders.projectId, projectId),
-            eq(projectFolders.name, DELIVERY_NOTE_FOLDER),
-            isNull(projectFolders.parentId)
-          )
-        )
+        .where(eq(projectFolders.id, folderId))
         .limit(1);
-
-      if (existing) return res.json(existing);
-
-      const [created] = await db
-        .insert(projectFolders)
-        .values({
-          projectId,
-          name: DELIVERY_NOTE_FOLDER,
-          parentId: null,
-          createdBy: currentUser.user.id,
-        })
-        .returning();
-      res.json(created);
+      res.json(folder);
     } catch (error) {
       handleError(res, error);
     }
@@ -3393,15 +3596,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
         ...rd,
         delivery: rd.delivery
           ? {
-              ...rd.delivery,
-              attachment: rd.delivery.attachment
-                ? {
-                    ...rd.delivery.attachment,
-                    fileUrl: mapUrl(rd.delivery.attachment.fileUrl),
-                    fileData: mapUrl(rd.delivery.attachment.fileData),
-                  }
-                : null,
-            }
+            ...rd.delivery,
+            attachment: rd.delivery.attachment
+              ? {
+                ...rd.delivery.attachment,
+                fileUrl: mapUrl(rd.delivery.attachment.fileUrl),
+                fileData: mapUrl(rd.delivery.attachment.fileData),
+              }
+              : null,
+          }
           : rd.delivery,
       }));
       for (const key of ["developer", "contractor", "consultant"] as const) {
@@ -3764,10 +3967,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         m.orgType === "contractor"
           ? "المقاول"
           : m.orgType === "consultant"
-          ? "الاستشاري"
-          : m.orgType === "developer"
-          ? "المالك/المطور"
-          : "المشروع",
+            ? "الاستشاري"
+            : m.orgType === "developer"
+              ? "المالك/المطور"
+              : "المشروع",
     });
 
     const filterOrFallback = (
@@ -5047,7 +5250,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         if (parentNcr) {
           // Update parent NCR status to "In Process"
           await db.update(requests)
-            .set({ 
+            .set({
               currentStatus: "In Process",
               updatedAt: sql`CURRENT_TIMESTAMP`
             })
@@ -5421,7 +5624,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-   app.post("/api/revisions/:id/documents", async (req, res) => {
+  app.post("/api/revisions/:id/documents", async (req, res) => {
     try {
       const currentUser = await getCurrentUserWithOrg(req);
       if (!currentUser) {
@@ -5453,10 +5656,52 @@ export async function registerRoutes(app: Express): Promise<Server> {
         documentRef: documentRef || null,
       });
 
-      // Broadcast update to all users viewing this request
+      // Broadcast update to all users viewing this request & mirror/attach metadata in Project Storage
       const revision = await storage.getRequestRevisionById(req.params.id);
       if (revision) {
         notificationWss.broadcastRequestUpdate(revision.requestId, currentUser.user.id, "document_added");
+        const parentReq = await storage.getRequest(revision.requestId);
+        if (parentReq) {
+          const reqRef =
+            parentReq.requestNumber && parentReq.referenceCode && parentReq.requestNumber !== parentReq.referenceCode
+              ? `${parentReq.requestNumber} (${parentReq.referenceCode})`
+              : parentReq.requestNumber || parentReq.referenceCode || null;
+          const reqLink = `/requests/${parentReq.id}`;
+          if (projectDocumentId) {
+            await attachUsageToDocument(
+              projectDocumentId,
+              {
+                docType: "inspection_request",
+                entityType: "inspection_request",
+                entityId: parentReq.id,
+                entityRef: reqRef,
+                linkUrl: reqLink,
+                sourceTable: "request_documents",
+                sourceId: requestDocument.id,
+              },
+              { actorUserId: currentUser.user.id, extraTags: [reqRef, documentType] },
+            );
+          } else if (fileUrl) {
+            await archiveAttachmentToProjectStorage({
+              projectId: parentReq.projectId,
+              docType: "inspection_request",
+              fileName,
+              objectPath: fileUrl,
+              contentType: mimeType || null,
+              size: fileSize ? Number(fileSize) : null,
+              uploadedBy: currentUser.user.id,
+              usage: {
+                entityType: "inspection_request",
+                entityId: parentReq.id,
+                entityRef: reqRef,
+                linkUrl: reqLink,
+                sourceTable: "request_documents",
+                sourceId: requestDocument.id,
+              },
+              extraTags: [reqRef, documentType],
+            });
+          }
+        }
       }
 
       const responseDoc = { ...requestDocument };
@@ -5505,6 +5750,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       await storage.deleteRequestDocument(req.params.id);
+      if (doc) {
+        let projectIdForCleanup = "";
+        if (doc.revisionId) {
+          const rev = await storage.getRequestRevisionById(doc.revisionId);
+          if (rev) {
+            const parentReq = await storage.getRequest(rev.requestId);
+            projectIdForCleanup = parentReq?.projectId ?? "";
+          }
+        }
+        await removeUsageFromProjectStorage(projectIdForCleanup, {
+          sourceTable: "request_documents",
+          sourceId: doc.id,
+          documentId: doc.projectDocumentId || undefined,
+        });
+      }
       res.status(204).send();
     } catch (error) {
       handleError(res, error);
@@ -6340,7 +6600,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (validatedData.statusCode !== undefined) updateData.statusCode = validatedData.statusCode;
       if (validatedData.receivedAt !== undefined) updateData.receivedAt = validatedData.receivedAt;
       if (validatedData.reviewedAt !== undefined) updateData.reviewedAt = validatedData.reviewedAt;
-      
+
       // Always register the review under the user who submits/updates it
       updateData.residentEngineerUserId = currentUser.user.id;
 
@@ -6420,6 +6680,43 @@ export async function registerRoutes(app: Express): Promise<Server> {
         uploadedBy: currentUser.user.id,
       });
 
+      // Mirror consultant attachment into Project Storage (Section 04 -> Consultant Attachments -> Photos / Documents)
+      const archivePath = fileUrl || (fileData && !String(fileData).startsWith("data:") ? fileData : null);
+      if (archivePath) {
+        const docType: DocumentTypeKey = isImageAttachment(fileName, fileType)
+          ? "consultant_photo"
+          : "consultant_doc";
+        const baseRef =
+          associatedRequest.requestNumber &&
+          associatedRequest.referenceCode &&
+          associatedRequest.requestNumber !== associatedRequest.referenceCode
+            ? `${associatedRequest.requestNumber} (${associatedRequest.referenceCode})`
+            : associatedRequest.requestNumber || associatedRequest.referenceCode || null;
+        const cleanTitle = (title || "").trim();
+        const isGenericTitle = ["site photo", "photo site", "photo", "image"].includes(cleanTitle.toLowerCase());
+        const entityRef = cleanTitle && !isGenericTitle && baseRef ? `${baseRef} — ${cleanTitle}` : baseRef || cleanTitle || null;
+
+        await archiveAttachmentToProjectStorage({
+          projectId: associatedRequest.projectId,
+          docType,
+          fileName,
+          objectPath: archivePath,
+          contentType: fileType || null,
+          size: fileSize ? Number(fileSize) : null,
+          uploadedBy: currentUser.user.id,
+          usage: {
+            entityType: "consultant_attachment",
+            entityId: associatedRequest.id,
+            entityRef,
+            sourceTable: "request_attachments",
+            sourceId: attachment.id,
+            linkUrl: `/requests/${associatedRequest.id}`,
+            locked: true,
+          },
+          extraTags: [associatedRequest.requestNumber, cleanTitle && !isGenericTitle ? cleanTitle : null],
+        });
+      }
+
       // Broadcast update to all users viewing this request
       notificationWss.broadcastRequestUpdate(associatedRequest.id, currentUser.user.id, "attachment_added");
 
@@ -6483,6 +6780,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       await storage.deleteRequestAttachment(req.params.id);
+      if (att && att.revisionId) {
+        const rev = await storage.getRequestRevisionById(att.revisionId);
+        const parentReq = rev ? await storage.getRequest(rev.requestId) : undefined;
+        if (parentReq?.projectId) {
+          await removeUsageFromProjectStorage(parentReq.projectId, {
+            sourceTable: "request_attachments",
+            sourceId: att.id,
+          });
+        }
+      }
       res.status(204).send();
     } catch (error) {
       handleError(res, error);
@@ -6611,7 +6918,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (req.body.chapterName !== undefined) updateData.chapterName = req.body.chapterName;
       if (req.body.activityName !== undefined) updateData.activityName = req.body.activityName;
       if (req.body.activityCode !== undefined) updateData.activityCode = req.body.activityCode;
-      
+
       if (metadata !== undefined) updateData.metadata = metadata;
 
       if (Object.keys(updateData).length === 0) {
@@ -6842,7 +7149,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const reqRecord = await storage.getRequest(revision.requestId);
       if (reqRecord) {
         const wfPerms = await storage.getProjectWorkflowPermissions(userId, reqRecord.projectId);
-        
+
         // 7. Check final approval assignment
         const finalApprovePerm = wfPerms.req_final_approve?.hasConfig ? wfPerms.req_final_approve : wfPerms.req_approve;
         if (
@@ -8502,6 +8809,26 @@ export async function registerRoutes(app: Express): Promise<Server> {
         supplierId: req.params.id,
       });
       const attachment = await storage.createSupplierAttachment(validatedData);
+      const supplier = await storage.getSupplier(req.params.id);
+      if (supplier && attachment.documentId) {
+        const currentUser = await getCurrentUserWithOrg(req);
+        await attachUsageToDocument(
+          attachment.documentId,
+          {
+            docType: "supplier_doc",
+            entityType: "supplier",
+            entityId: supplier.id,
+            entityRef: supplier.supplierName,
+            partyType: "supplier",
+            partyId: supplier.id,
+            partyName: supplier.supplierName,
+            linkUrl: `/projects/${supplier.projectId}/purchase-orders`,
+            sourceTable: "supplier_attachments",
+            sourceId: attachment.id,
+          },
+          { actorUserId: currentUser?.user.id ?? null },
+        );
+      }
       res.status(201).json(attachment);
     } catch (error) {
       handleError(res, error);
@@ -8510,7 +8837,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.delete("/api/suppliers/attachments/:id", async (req, res) => {
     try {
+      const [existing] = await db
+        .select()
+        .from(supplierAttachments)
+        .where(eq(supplierAttachments.id, req.params.id));
       await storage.deleteSupplierAttachment(req.params.id);
+      if (existing) {
+        await removeUsageFromProjectStorage("", {
+          sourceTable: "supplier_attachments",
+          sourceId: existing.id,
+          documentId: existing.documentId,
+        });
+      }
       res.status(204).send();
     } catch (error) {
       handleError(res, error);
@@ -8534,6 +8872,23 @@ export async function registerRoutes(app: Express): Promise<Server> {
         materialId: req.params.id,
       });
       const attachment = await storage.createMaterialAttachment(validatedData);
+      const material = await storage.getMaterial(req.params.id);
+      if (material && attachment.documentId) {
+        const currentUser = await getCurrentUserWithOrg(req);
+        await attachUsageToDocument(
+          attachment.documentId,
+          {
+            docType: "material_doc",
+            entityType: "material",
+            entityId: material.id,
+            entityRef: material.materialName,
+            linkUrl: `/projects/${material.projectId}/warehouse`,
+            sourceTable: "material_attachments",
+            sourceId: attachment.id,
+          },
+          { actorUserId: currentUser?.user.id ?? null, extraTags: [material.materialName] },
+        );
+      }
       res.status(201).json(attachment);
     } catch (error) {
       handleError(res, error);
@@ -8542,7 +8897,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.delete("/api/materials/attachments/:id", async (req, res) => {
     try {
+      const [existing] = await db
+        .select()
+        .from(materialAttachments)
+        .where(eq(materialAttachments.id, req.params.id));
       await storage.deleteMaterialAttachment(req.params.id);
+      if (existing) {
+        await removeUsageFromProjectStorage("", {
+          sourceTable: "material_attachments",
+          sourceId: existing.id,
+          documentId: existing.documentId,
+        });
+      }
       res.status(204).send();
     } catch (error) {
       handleError(res, error);
@@ -8772,7 +9138,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         createdBy: user?.id,
       });
       const item = await storage.createSnagItem(validated);
-      
+
       // Auto-log creation history
       await storage.createSnagItemHistory({
         snagItemId: item.id,
@@ -8836,7 +9202,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const user = req.user as User | undefined;
       const existing = await storage.getSnagItem(req.params.id);
       const data = { ...req.body };
-      
+
       // Handle auto sign-off timestamp when status changes to 'closed'
       if (data.status === "closed") {
         data.closedBy = user?.id;
@@ -8858,18 +9224,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const item = await storage.updateSnagItem(req.params.id, validated);
 
       // Auto-log audit history entry
-      const logAction = data.status === "closed" 
-        ? "CLOSED" 
-        : data.contractorComment 
-          ? "REPAIRED" 
-          : data.consultantReviewComment 
-            ? "REVIEWED" 
+      const logAction = data.status === "closed"
+        ? "CLOSED"
+        : data.contractorComment
+          ? "REPAIRED"
+          : data.consultantReviewComment
+            ? "REVIEWED"
             : "UPDATED";
 
-      const commentText = data.contractorComment 
-        || data.consultantReviewComment 
-        || data.pmReviewComment 
-        || data.resolutionDescription 
+      const commentText = data.contractorComment
+        || data.consultantReviewComment
+        || data.pmReviewComment
+        || data.resolutionDescription
         || `Status updated to ${data.status || item.status}`;
 
       await storage.createSnagItemHistory({
@@ -9222,16 +9588,38 @@ export async function registerRoutes(app: Express): Promise<Server> {
         });
       }
 
+      const supplierForQuote = await storage.getSupplier(quoteData.supplierId);
+      if (quote.documentId) {
+        await attachUsageToDocument(
+          quote.documentId,
+          {
+            docType: "quotation",
+            entityType: "quotation",
+            entityId: quote.id,
+            entityRef: rfq.rfqNumber,
+            partyType: "supplier",
+            partyId: quote.supplierId,
+            partyName: supplierForQuote?.supplierName ?? null,
+            linkUrl: `/projects/${rfq.projectId}/rfqs/${rfq.id}`,
+            sourceTable: "quotations",
+            sourceId: quote.id,
+          },
+          {
+            actorUserId: currentUser.user.id,
+            extraTags: [rfq.rfqNumber, supplierForQuote?.supplierName],
+          },
+        );
+      }
+
       const completeQuote = await storage.getQuotation(quote.id);
       res.status(201).json(completeQuote);
       const user = req.user as User | undefined;
       if (rfq && user?.id) {
-        const supplier = await storage.getSupplier(quoteData.supplierId);
         notificationService.notifyQuotationReceived({
           projectId: rfq.projectId,
           rfqNumber: rfq.rfqNumber,
           rfqId: rfq.id,
-          supplierName: supplier?.supplierName || "",
+          supplierName: supplierForQuote?.supplierName || "",
           createdByUserId: user.id,
           rfqCreatedByUserId: rfq.createdBy,
         });
@@ -9252,7 +9640,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.delete("/api/quotations/:id", async (req, res) => {
     try {
+      const [existing] = await db.select().from(quotations).where(eq(quotations.id, req.params.id));
       await storage.deleteQuotation(req.params.id);
+      if (existing?.documentId) {
+        await removeUsageFromProjectStorage("", {
+          sourceTable: "quotations",
+          sourceId: existing.id,
+          documentId: existing.documentId,
+        });
+      }
       res.status(204).send();
     } catch (error) {
       handleError(res, error);
@@ -9497,6 +9893,24 @@ export async function registerRoutes(app: Express): Promise<Server> {
         supplierName: po.supplierName,
         performedBy: ctx.currentUser.user.id,
       });
+      if (validated.deliveryNoteId) {
+        await attachUsageToDocument(
+          validated.deliveryNoteId,
+          {
+            docType: "delivery_note",
+            entityType: "delivery",
+            entityId: receipt.id,
+            entityRef: receipt.shipmentNumber || po.poNumber,
+            partyType: po.supplierName ? "supplier" : null,
+            partyId: po.supplierId ?? null,
+            partyName: po.supplierName || null,
+            linkUrl: `/projects/${po.projectId}/deliveries`,
+            sourceTable: "deliveries",
+            sourceId: receipt.id,
+          },
+          { actorUserId: ctx.currentUser.user.id, extraTags: [po.poNumber] },
+        );
+      }
       res.status(201).json(receipt);
       // data is the order with its updated received quantities; the shipment itself rides along
       webhookService.emit({ event: "purchase_order", action: "received", projectId: po.projectId, recordId: po.id, actorId: ctx.currentUser.user.id, extra: { receipt } });

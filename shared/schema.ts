@@ -4,6 +4,7 @@ import { relations } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 import { LANGUAGES, enumMap } from "./i18n";
+import type { DocumentMetadata } from "./document-metadata";
 
 export const organizations = pgTable("organizations", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
@@ -92,6 +93,7 @@ export const documents = pgTable("documents", {
   fileName: text("file_name"), // Original filename
   uploadedBy: varchar("uploaded_by").references(() => users.id),
   tags: json("tags").$type<string[]>().default([]).notNull(),
+  metadata: jsonb("metadata").$type<DocumentMetadata>().default({}).notNull(),
 }, (table) => ({
   projectIdIdx: uniqueIndex("docs_project_id_idx").on(table.projectId, table.id),
 }));
@@ -1315,6 +1317,7 @@ export const insertDocumentSchema = createInsertSchema(documents).extend({
   id: z.string().optional(),
   uploadDate: z.string().optional(),
   tags: z.array(z.string()).optional(),
+  metadata: z.record(z.any()).optional(),
 });
 export type InsertDocument = z.infer<typeof insertDocumentSchema>;
 export type Document = typeof documents.$inferSelect;

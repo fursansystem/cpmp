@@ -88,6 +88,12 @@ import { notificationWss } from "./websocket";
 import { notificationService } from "./notification-service";
 import { webhookService } from "./webhook-service";
 import { permitsService } from "./permits-service";
+import {
+  archiveAttachmentToProjectStorage,
+  removeUsageFromProjectStorage,
+  setContractDocumentsLockState,
+} from "./storage-archive-service";
+import type { DocumentTypeKey, DocumentUsageRef } from "@shared/document-metadata";
 import { OPEN_PERMIT, permitAttention, type PermitFeeRow } from "@shared/permits";
 import { translate } from "@shared/i18n";
 
@@ -3024,6 +3030,7 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
         updatedAt: now,
       }).where(eq(subcontractorContracts.id, row.id));
       await log(row.projectId, "subcontractor_contract", row.id, action, ctx.cu.user.id, { from: row.status, to: nextStatus, note });
+      void setContractDocumentsLockState(row.projectId, row.id, true);
       broadcast(row.projectId, ctx);
       return res.json({ ok: true, status: nextStatus });
     }
@@ -3037,6 +3044,7 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
         updatedAt: now,
       }).where(eq(subcontractorContracts.id, row.id));
       await log(row.projectId, "subcontractor_contract", row.id, "reopen", ctx.cu.user.id, { from: row.status, to: "active", note });
+      void setContractDocumentsLockState(row.projectId, row.id, false);
       broadcast(row.projectId, ctx);
       return res.json({ ok: true, status: "active" });
     }
@@ -3054,14 +3062,18 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     const [cert] = await db.select({ id: paymentSubcontractorCertificates.id }).from(paymentSubcontractorCertificates).where(eq(paymentSubcontractorCertificates.contractId, row.id)).limit(1);
     const [issue] = await db.select({ id: materialIssues.id }).from(materialIssues).where(eq(materialIssues.contractId, row.id)).limit(1);
     if (cert || issue) return fail(409, "This contract has certificates or material issues linked to it and cannot be deleted");
-    await db
+    const removedContractAtts = await db
       .delete(paymentAttachments)
       .where(
         and(
           inArray(paymentAttachments.entityType, ["subcontractor_contract", "subcontractor_contract_settlement"]),
           eq(paymentAttachments.entityId, row.id),
         ),
-      );
+      )
+      .returning({ id: paymentAttachments.id });
+    for (const ra of removedContractAtts) {
+      void removeUsageFromProjectStorage(row.projectId, { sourceTable: "payment_attachments", sourceId: ra.id });
+    }
     await db.delete(subcontractorContracts).where(eq(subcontractorContracts.id, row.id));
     await log(row.projectId, "subcontractor_contract", row.id, "deleted", ctx.cu.user.id, { note: `${row.contractNo} — ${row.title}` });
     broadcast(row.projectId, ctx);
@@ -3884,6 +3896,99 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     const logEntityType: PaymentEntityType = type === "subcontractor_contract_settlement" ? "subcontractor_contract" : type;
     const logNote = type === "subcontractor_contract_settlement" ? `[مخالصة/إقفال] ${data.fileName}` : data.fileName;
     await log(entity.projectId, logEntityType, data.entityId, "file_added", ctx.cu.user.id, { note: logNote });
+
+    // Auto-archive into unified Project Storage with bilingual folders + origin/usages metadata
+    void (async () => {
+      try {
+        let docType: DocumentTypeKey = "general";
+        let entityRef: string | null = null;
+        let partyType: DocumentUsageRef["partyType"] = null;
+        let partyId: string | null = null;
+        let partyName: string | null = null;
+        let linkUrl: string | null = `/payments?project=${entity.projectId}`;
+        let locked = false;
+
+        if (type === "subcontractor_contract" || type === "subcontractor_contract_settlement") {
+          const [cnt] = await db.select().from(subcontractorContracts).where(eq(subcontractorContracts.id, data.entityId));
+          docType = type === "subcontractor_contract_settlement" ? "subcontractor_settlement" : "subcontractor_contract";
+          entityRef = cnt?.contractNo ?? null;
+          partyType = "subcontractor";
+          partyId = cnt?.subcontractorId ?? null;
+          partyName = cnt?.subcontractorName ?? null;
+          linkUrl = `/projects/${entity.projectId}/subcontractors`;
+          locked = Boolean(cnt && cnt.status !== "active");
+        } else if (type === "subcontractor_certificate") {
+          const [cert] = await db.select().from(paymentSubcontractorCertificates).where(eq(paymentSubcontractorCertificates.id, data.entityId));
+          docType = "subcontractor_ipc";
+          entityRef = cert?.certNo ?? null;
+          partyType = "subcontractor";
+          partyId = cert?.subcontractorId ?? null;
+          partyName = cert?.subcontractorName ?? null;
+          linkUrl = `/payments/certificates/${data.entityId}`;
+          locked = cert?.status === "paid";
+        } else if (type === "bill_request") {
+          const [bill] = await db.select().from(paymentBillRequests).where(eq(paymentBillRequests.id, data.entityId));
+          docType = "bill_invoice";
+          entityRef = bill?.requestNo ?? null;
+          partyType = bill?.supplierId ? "supplier" : null;
+          partyId = bill?.supplierId ?? null;
+          partyName = bill?.payeeName ?? null;
+          linkUrl = `/payments?tab=bills&project=${entity.projectId}&focus=${data.entityId}`;
+        } else if (type === "payment_order") {
+          const [ord] = await db.select().from(paymentOrders).where(eq(paymentOrders.id, data.entityId));
+          docType = "payment_order";
+          entityRef = ord?.orderNo ?? null;
+          partyType = ord?.subcontractorId ? "subcontractor" : ord?.supplierId ? "supplier" : null;
+          partyId = ord?.subcontractorId ?? ord?.supplierId ?? null;
+          partyName = ord?.payeeName ?? null;
+          linkUrl = `/payments?tab=orders&project=${entity.projectId}&focus=${data.entityId}`;
+        } else if (type === "fine") {
+          const [f] = await db.select().from(paymentFines).where(eq(paymentFines.id, data.entityId));
+          docType = "fine_chargeback";
+          entityRef = f?.title ?? null;
+          partyType = f?.subcontractorId ? "subcontractor" : null;
+          partyId = f?.subcontractorId ?? null;
+          if (f?.subcontractorId) {
+            const [s] = await db.select({ name: projectSubcontractors.name }).from(projectSubcontractors).where(eq(projectSubcontractors.id, f.subcontractorId));
+            partyName = s?.name ?? null;
+          }
+          linkUrl = `/payments?tab=fines&project=${entity.projectId}&focus=${data.entityId}`;
+        } else if (type === "chargeback") {
+          const [cb] = await db.select().from(paymentChargebacks).where(eq(paymentChargebacks.id, data.entityId));
+          docType = "fine_chargeback";
+          entityRef = cb?.chargeNo ?? null;
+          partyType = "subcontractor";
+          partyId = cb?.subcontractorId ?? null;
+          partyName = cb?.subcontractorName ?? null;
+          linkUrl = `/payments?tab=subcontractors&project=${entity.projectId}`;
+        }
+
+        await archiveAttachmentToProjectStorage({
+          projectId: entity.projectId,
+          docType,
+          fileName: data.fileName,
+          objectPath: data.objectPath,
+          contentType: data.contentType ?? null,
+          size: data.size ?? null,
+          uploadedBy: ctx.cu.user.id,
+          usage: {
+            entityType: type,
+            entityId: data.entityId,
+            entityRef,
+            partyType,
+            partyId,
+            partyName,
+            sourceTable: "payment_attachments",
+            sourceId: row.id,
+            linkUrl,
+            locked,
+          },
+        });
+      } catch (err) {
+        console.error("[Payments] Project Storage archive sync failed:", err);
+      }
+    })();
+
     broadcast(entity.projectId, ctx);
     res.status(201).json(row);
   }));
@@ -3931,6 +4036,7 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       }
     }
     await db.delete(paymentAttachments).where(eq(paymentAttachments.id, file.id));
+    void removeUsageFromProjectStorage(file.projectId, { sourceTable: "payment_attachments", sourceId: file.id });
     const logEntityType: PaymentEntityType = type === "subcontractor_contract_settlement" ? "subcontractor_contract" : type;
     const logNote = type === "subcontractor_contract_settlement" ? `[مخالصة/إقفال] ${file.fileName}` : file.fileName;
     await log(file.projectId, logEntityType, file.entityId, "file_removed", ctx.cu.user.id, { note: logNote });
