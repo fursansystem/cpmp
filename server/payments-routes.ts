@@ -87,6 +87,7 @@ import {
 import { notificationWss } from "./websocket";
 import { notificationService } from "./notification-service";
 import { webhookService } from "./webhook-service";
+import { recordAuditEvent, buildDomainAuditDescription } from "./audit-service";
 import { permitsService } from "./permits-service";
 import { OPEN_PERMIT, permitAttention, type PermitFeeRow } from "@shared/permits";
 import { translate } from "@shared/i18n";
@@ -749,7 +750,7 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
   const broadcast = (projectId: string, ctx: Ctx) =>
     notificationWss.broadcastPaymentsUpdate(projectId, ctx.cu.user.id);
 
-  // Every logged step is also an outgoing webhook event: the payment entity types are webhook event types
+  // Every logged step is also an outgoing webhook event and an Enterprise Audit Event
   const log = async (
     projectId: string,
     entityType: PaymentEntityType,
@@ -769,6 +770,64 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       userId,
     });
     webhookService.emit({ event: entityType, action, projectId, recordId: entityId, actorId: userId, change: extra });
+
+    const actUpper = action.toUpperCase();
+    const isCert = entityType === "subcontractor_certificate";
+    const isOrder = entityType === "payment_order";
+    const isBill = entityType === "bill_request";
+
+    void recordAuditEvent({
+      userId: userId || undefined,
+      projectId,
+      module: isCert
+        ? "INTERIM_PAYMENT_CERTIFICATES"
+        : isOrder
+        ? "PAYMENT_APPLICATIONS"
+        : isBill
+        ? "INVOICES"
+        : "FINANCIAL_PAYMENTS",
+      entityType: entityType.toUpperCase(),
+      entityId,
+      actionType:
+        actUpper.includes("APPROVE")
+          ? "APPROVE"
+          : actUpper.includes("REJECT") || actUpper.includes("DECLINE")
+          ? "REJECT"
+          : actUpper.includes("SUBMIT") || actUpper.includes("REQUEST")
+          ? "SUBMIT"
+          : actUpper.includes("PAY")
+          ? "APPROVE"
+          : actUpper.includes("CREATE")
+          ? "CREATE"
+          : "UPDATE",
+      eventCategory:
+        entityType === "subcontractor_contract"
+          ? actUpper.includes("BOQ")
+            ? "BOQ"
+            : actUpper.includes("VO_")
+            ? "VARIATION"
+            : "CONTRACT"
+          : isCert
+          ? "CERTIFICATE"
+          : "FINANCIAL",
+      eventCode: `${
+        entityType === "subcontractor_contract"
+          ? "CONTRACT"
+          : isCert
+          ? "IPC"
+          : "FINANCIAL"
+      }.${entityType.toUpperCase()}.${actUpper}`,
+      description: buildDomainAuditDescription(entityType, action, extra),
+      beforeState: extra.from ? { status: extra.from } : null,
+      afterState: extra.to ? { status: extra.to, note: extra.note ?? null } : extra.note ? { note: extra.note } : null,
+      workflowStage: extra.to || action,
+      approvalStatus: extra.to ? extra.to.toUpperCase() : actUpper,
+      riskLevel:
+        actUpper.includes("APPROVE") || actUpper.includes("PAY") || actUpper.includes("REJECT")
+          ? "CRITICAL"
+          : "HIGH",
+      outcomeStatus: "SUCCESS",
+    });
   };
 
   // Numbers are per project. The unique index on (project_id, seq) is the real guard, so a

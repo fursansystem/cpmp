@@ -98,7 +98,7 @@ export const documents = pgTable("documents", {
 
 export const activities = pgTable("activities", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  projectId: varchar("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+  projectId: varchar("project_id").notNull().references(() => projects.id),
   requestId: varchar("request_id").references(() => requests.id, { onDelete: "set null" }), // Link to workflow request
   type: text("type").notNull(),
   title: text("title").notNull(),
@@ -400,7 +400,7 @@ export const requestRevisions = pgTable("request_revisions", {
 // Request Status History - Audit trail for status changes
 export const requestStatusHistory = pgTable("request_status_history", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  revisionId: varchar("revision_id").notNull().references(() => requestRevisions.id, { onDelete: "cascade" }),
+  revisionId: varchar("revision_id").notNull().references(() => requestRevisions.id),
   oldStatus: text("old_status").notNull(),
   newStatus: text("new_status").notNull(),
   changedBy: varchar("changed_by_user_id").notNull().references(() => users.id),
@@ -3485,4 +3485,137 @@ export const projectWorkflowAssignmentsRelations = relations(
 export const insertProjectWorkflowAssignmentSchema = createInsertSchema(projectWorkflowAssignments);
 export type ProjectWorkflowAssignment = typeof projectWorkflowAssignments.$inferSelect;
 export type InsertProjectWorkflowAssignment = typeof projectWorkflowAssignments.$inferInsert;
+
+// ==================== ENTERPRISE AUDIT LOG & FORENSIC LEDGER (P1) ====================
+
+export interface AuditChangedField {
+  path: string;
+  label?: string;
+  old: unknown;
+  new: unknown;
+  origin?: "USER_INPUT" | "SYSTEM_DERIVED";
+  visibility?: "PUBLIC_CONTRACTUAL" | "COMPANY_INTERNAL" | "COMMERCIAL_SEALED" | "SECURITY_RESTRICTED";
+}
+
+export interface AuditFinancialDelta {
+  currency: string;
+  previousAmount?: number | null;
+  newAmount?: number | null;
+  netDelta?: number | null;
+}
+
+export interface AuditRelatedRecord {
+  entityType: string;
+  entityId: string;
+  ref?: string | null;
+  role: string;
+}
+
+// Universal Audit Events Table (Zero ON DELETE CASCADE to guarantee forensic permanence)
+export const auditEvents = pgTable(
+  "audit_events",
+  {
+    id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+    chainSequence: integer("chain_sequence"),
+    correlationId: varchar("correlation_id", { length: 64 }).notNull(),
+    causationId: varchar("causation_id", { length: 64 }),
+    timestampUtc: timestamp("timestamp_utc", { withTimezone: true }).notNull().defaultNow(),
+    effectiveBusinessDate: timestamp("effective_business_date", { withTimezone: true }),
+
+    // Actor & Multi-Company Context
+    userId: varchar("user_id", { length: 64 }).notNull(),
+    userName: text("user_name").notNull(),
+    actingOnBehalfOfUserId: varchar("acting_on_behalf_of_user_id", { length: 64 }),
+    userRoleSnapshot: jsonb("user_role_snapshot").$type<Record<string, unknown>>().notNull().default({}),
+    companyId: varchar("company_id", { length: 64 }),
+    companyName: text("company_name"),
+    organizationId: varchar("organization_id", { length: 64 }),
+    projectId: varchar("project_id", { length: 64 }),
+    projectName: text("project_name"),
+    contractId: varchar("contract_id", { length: 64 }),
+    contractRef: text("contract_ref"),
+
+    // Target Entity & Standardized Taxonomy
+    module: varchar("module", { length: 64 }).notNull(),
+    entityType: varchar("entity_type", { length: 64 }).notNull(),
+    entityId: varchar("entity_id", { length: 128 }).notNull(),
+    entityDisplayRef: text("entity_display_ref"),
+    actionType: varchar("action_type", { length: 32 }).notNull(),
+    eventCategory: varchar("event_category", { length: 32 }).notNull(),
+    eventCode: varchar("event_code", { length: 128 }).notNull(),
+    description: text("description").notNull(),
+
+    // Structural & Semantic Diffs
+    beforeState: jsonb("before_state").$type<Record<string, unknown> | null>(),
+    afterState: jsonb("after_state").$type<Record<string, unknown> | null>(),
+    changedFields: jsonb("changed_fields").$type<AuditChangedField[]>().notNull().default([]),
+    financialDelta: jsonb("financial_delta").$type<AuditFinancialDelta | null>(),
+
+    // Workflow & Approval Context
+    workflowStage: varchar("workflow_stage", { length: 64 }),
+    approvalStatus: varchar("approval_status", { length: 32 }),
+
+    // Technical Telemetry & Origin
+    ipAddress: varchar("ip_address", { length: 64 }),
+    device: varchar("device", { length: 128 }),
+    browser: varchar("browser", { length: 128 }),
+    deviceContext: jsonb("device_context").$type<Record<string, unknown>>().notNull().default({}),
+    sessionId: varchar("session_id", { length: 128 }),
+    source: varchar("source", { length: 32 }).notNull().default("WEB_UI"),
+    apiKeyId: varchar("api_key_id", { length: 64 }),
+
+    // Risk & Outcome
+    riskLevel: varchar("risk_level", { length: 16 }).notNull().default("LOW"), // LOW | MEDIUM | HIGH | CRITICAL
+    outcomeStatus: varchar("outcome_status", { length: 16 }).notNull().default("SUCCESS"), // SUCCESS | FAILURE | DENIED
+    errorDetails: jsonb("error_details").$type<Record<string, unknown> | null>(),
+
+    // Graph Relationships & Evidence
+    relatedRecords: jsonb("related_records").$type<AuditRelatedRecord[]>().notNull().default([]),
+    evidenceAttachments: jsonb("evidence_attachments").$type<Record<string, unknown>[]>().notNull().default([]),
+  },
+  (table) => ({
+    projectTimeIdx: index("idx_audit_events_project_time").on(table.projectId, table.timestampUtc),
+    contractTimeIdx: index("idx_audit_events_contract_time").on(table.contractId, table.timestampUtc),
+    userTimeIdx: index("idx_audit_events_user_time").on(table.userId, table.timestampUtc),
+    entityTimeIdx: index("idx_audit_events_entity_time").on(table.entityType, table.entityId, table.timestampUtc),
+    correlationIdx: index("idx_audit_events_correlation").on(table.correlationId),
+    categoryRiskIdx: index("idx_audit_events_category_risk").on(table.eventCategory, table.riskLevel, table.timestampUtc),
+    moduleTimeIdx: index("idx_audit_events_module_time").on(table.module, table.timestampUtc),
+  })
+);
+
+// Fast Transitive Graph Index Table for Entity Lifecycle Timelines & Contract 360 Dossiers
+export const auditEntityLinks = pgTable(
+  "audit_entity_links",
+  {
+    id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+    eventId: varchar("event_id", { length: 64 }).notNull(),
+    timestampUtc: timestamp("timestamp_utc", { withTimezone: true }).notNull().defaultNow(),
+    companyId: varchar("company_id", { length: 64 }),
+    projectId: varchar("project_id", { length: 64 }),
+    contractId: varchar("contract_id", { length: 64 }),
+    linkedEntityType: varchar("linked_entity_type", { length: 64 }).notNull(),
+    linkedEntityId: varchar("linked_entity_id", { length: 128 }).notNull(),
+    linkedEntityRef: text("linked_entity_ref"),
+    relationshipRole: varchar("relationship_role", { length: 32 }).notNull(), // PRIMARY | PARENT_PROJECT | PARENT_CONTRACT | RELATED
+    eventCategory: varchar("event_category", { length: 32 }).notNull(),
+    eventCode: varchar("event_code", { length: 128 }).notNull(),
+    riskLevel: varchar("risk_level", { length: 16 }).notNull().default("LOW"),
+  },
+  (table) => ({
+    linkedLookupIdx: index("idx_audit_entity_links_lookup").on(
+      table.linkedEntityType,
+      table.linkedEntityId,
+      table.timestampUtc
+    ),
+    eventIdx: index("idx_audit_entity_links_event").on(table.eventId),
+  })
+);
+
+export const insertAuditEventSchema = createInsertSchema(auditEvents);
+export type AuditEvent = typeof auditEvents.$inferSelect;
+export type InsertAuditEvent = typeof auditEvents.$inferInsert;
+export type AuditEntityLink = typeof auditEntityLinks.$inferSelect;
+export type InsertAuditEntityLink = typeof auditEntityLinks.$inferInsert;
+
 

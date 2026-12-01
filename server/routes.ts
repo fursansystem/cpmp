@@ -73,6 +73,7 @@ import { registerWebhookRoutes } from "./webhook-routes";
 import { webhookService } from "./webhook-service";
 import { translate, dirOf } from "@shared/i18n";
 import { registerErpRoutes } from "./erp-routes";
+import { registerAuditRoutes } from "./audit-routes";
 import { applyApprovedWirRevision, countCertificatesByProject } from "./progress-matrix-service";
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -578,6 +579,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
     return res.status(500).json({ error: "Internal server error" });
   };
+
+  // Enterprise Audit Log & Forensic Ledger Routes
+  registerAuditRoutes(app);
 
   // Progress Matrix & Payment Certificates (مصفوفة الإنجاز والمستخلصات)
   registerProgressMatrixRoutes(app, { getCurrentUserWithOrg, handleError });

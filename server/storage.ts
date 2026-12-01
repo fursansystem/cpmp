@@ -86,6 +86,7 @@ import {
 import { db } from "./db";
 import { eq, lt, lte, gte, and, or, isNull, isNotNull, max, sql, desc, inArray, not } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
+import { recordAuditEvent } from "./audit-service";
 
 // Everything needed to turn an accepted invitation into an organization and its first
 // admin. The email and the sector come from the invitation, not from the submitted form.
@@ -4015,6 +4016,32 @@ export class DatabaseStorage implements IStorage {
       .insert(requestStatusHistory)
       .values(data)
       .returning();
+
+    const newSt = (data.newStatus || "").toLowerCase();
+    const isApprove = newSt.includes("approv") || newSt === "closed";
+    const isReject = newSt.includes("reject") || newSt.includes("return");
+
+    void recordAuditEvent({
+      userId: data.changedBy,
+      module: "WORKFLOWS_APPROVALS",
+      entityType: "REQUEST_REVISION",
+      entityId: data.revisionId,
+      actionType: isApprove ? "APPROVE" : isReject ? "REJECT" : "UPDATE",
+      eventCategory: "WORKFLOW",
+      eventCode: isApprove
+        ? "WORKFLOW.STEP.APPROVED"
+        : isReject
+        ? "WORKFLOW.STEP.REJECTED"
+        : "WORKFLOW.STEP.STATUS_CHANGED",
+      description: `تغيير حالة مراجعة الطلب في مسار الاعتماد من [${data.oldStatus}] إلى [${data.newStatus}]${data.remarks ? ` — ${data.remarks}` : ""}`,
+      beforeState: { status: data.oldStatus },
+      afterState: { status: data.newStatus, remarks: data.remarks || null },
+      workflowStage: data.newStatus,
+      approvalStatus: isApprove ? "APPROVED" : isReject ? "REJECTED" : data.newStatus.toUpperCase(),
+      riskLevel: isApprove || isReject ? "HIGH" : "MEDIUM",
+      outcomeStatus: "SUCCESS",
+    });
+
     return history;
   }
 

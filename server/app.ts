@@ -13,6 +13,8 @@ import bcrypt from "bcryptjs";
 import { registerRoutes } from "./routes";
 import { storage } from "./storage";
 import { sessionMiddleware } from "./session";
+import { auditContextMiddleware } from "./audit-service";
+import { automaticTier1AuditMiddleware } from "./audit-routes";
 
 export function log(message: string, source = "express") {
   const formattedTime = new Date().toLocaleTimeString("en-US", {
@@ -51,6 +53,10 @@ app.use(sessionMiddleware);
 // Passport setup
 app.use(passport.initialize());
 app.use(passport.session());
+
+// Enterprise Audit Execution Context (AsyncLocalStorage) & Tier-1 Mutation Auditing
+app.use(auditContextMiddleware);
+app.use(automaticTier1AuditMiddleware);
 
 passport.use(new LocalStrategy(async (username, password, done) => {
   try {
