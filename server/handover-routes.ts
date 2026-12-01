@@ -8,6 +8,7 @@ import { z } from "zod";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "./db";
 import { storage } from "./storage";
+import { archiveAttachmentToProjectStorage, removeUsageFromProjectStorage } from "./storage-archive-service";
 import {
   clients,
   handoverActivity,
@@ -791,6 +792,31 @@ export function registerHandoverRoutes(app: Express, { getCurrentUserWithOrg, ha
         .returning();
 
       await logActivity(project.id, handover.id, "file_added", ctx.user.id, { note: data.fileName });
+      void (async () => {
+        const [cl] = handover.clientId
+          ? await db.select({ fullName: clients.fullName }).from(clients).where(eq(clients.id, handover.clientId))
+          : [];
+        await archiveAttachmentToProjectStorage({
+          projectId: project.id,
+          docType: "handover_doc",
+          fileName: data.fileName,
+          objectPath: data.objectPath,
+          contentType: data.contentType ?? null,
+          size: data.size ?? null,
+          uploadedBy: ctx.user.id,
+          usage: {
+            entityType: "unit_handover",
+            entityId: handover.id,
+            entityRef: handover.handoverNo,
+            partyType: cl ? "client" : null,
+            partyId: handover.clientId ?? null,
+            partyName: cl?.fullName ?? null,
+            sourceTable: "handover_attachments",
+            sourceId: row.id,
+            linkUrl: `/handover/${handover.id}`,
+          },
+        });
+      })();
       res.status(201).json(row);
     }),
   );
@@ -802,6 +828,7 @@ export function registerHandoverRoutes(app: Express, { getCurrentUserWithOrg, ha
       if (!file) return fail(404, "Attachment not found");
       await loadHandover(ctx, file.handoverId);
       await db.delete(handoverAttachments).where(eq(handoverAttachments.id, file.id));
+      void removeUsageFromProjectStorage(file.projectId, { sourceTable: "handover_attachments", sourceId: file.id });
       await logActivity(file.projectId, file.handoverId, "file_removed", ctx.user.id, { note: file.fileName });
       res.json({ success: true });
     }),

@@ -11,6 +11,7 @@ import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "./db";
 import { storage } from "./storage";
+import { archiveAttachmentToProjectStorage, removeUsageFromProjectStorage } from "./storage-archive-service";
 import {
   paymentOrders,
   permitActivity,
@@ -837,6 +838,25 @@ export function registerPermitsRoutes(app: Express, deps: Deps) {
       uploadedBy: me(ctx),
     }).returning();
     await permitsService.log(db, tx, "file_added", me(ctx), { note: data.fileName });
+    void archiveAttachmentToProjectStorage({
+      projectId: tx.projectId,
+      docType: "permit_doc",
+      fileName: data.fileName,
+      objectPath: data.objectPath,
+      contentType: data.contentType ?? null,
+      size: data.size ?? null,
+      uploadedBy: me(ctx),
+      usage: {
+        entityType: "permit_transaction",
+        entityId: tx.id,
+        entityRef: tx.transactionNo,
+        partyType: "authority",
+        partyName: tx.authorityName ?? null,
+        sourceTable: "permit_attachments",
+        sourceId: row.id,
+        linkUrl: `/permits/${tx.id}`,
+      },
+    });
     after(tx, ctx);
     res.status(201).json(row);
   }));
@@ -847,6 +867,7 @@ export function registerPermitsRoutes(app: Express, deps: Deps) {
     const { tx } = await loadTx(ctx, file.transactionId);
     if (file.uploadedBy !== me(ctx) && !isDev(ctx, tx.projectId)) return fail(403, "You can only remove files you uploaded");
     await db.delete(permitAttachments).where(eq(permitAttachments.id, file.id));
+    void removeUsageFromProjectStorage(file.projectId, { sourceTable: "permit_attachments", sourceId: file.id });
     if (file.requirementId) {
       // the requirement is missing again once its last file is gone
       const left = await db.select({ id: permitAttachments.id }).from(permitAttachments).where(eq(permitAttachments.requirementId, file.requirementId));

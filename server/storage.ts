@@ -972,6 +972,7 @@ export class DatabaseStorage implements IStorage {
       fileName: documents.fileName,
       uploadedBy: documents.uploadedBy,
       tags: documents.tags,
+      metadata: documents.metadata,
     }).from(documents).orderBy(desc(documents.uploadDate)) as any;
   }
 
@@ -989,6 +990,7 @@ export class DatabaseStorage implements IStorage {
       fileName: documents.fileName,
       uploadedBy: documents.uploadedBy,
       tags: documents.tags,
+      metadata: documents.metadata,
     }).from(documents).where(eq(documents.projectId, projectId)).orderBy(desc(documents.uploadDate)) as any;
   }
 

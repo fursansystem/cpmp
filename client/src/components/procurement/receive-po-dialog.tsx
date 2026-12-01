@@ -28,6 +28,7 @@ import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from "@
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
 import { cn } from "@/lib/utils";
+import { formatBilingualFolderName } from "@shared/document-metadata";
 
 interface ReceivePoDialogProps {
   open: boolean;
@@ -42,7 +43,7 @@ const num = (v: unknown) =>
 const today = () => new Date().toISOString().split("T")[0];
 
 export function ReceivePoDialog({ open, onOpenChange, projectId, po }: ReceivePoDialogProps) {
-  const { t } = useTranslation("procurement");
+  const { t, i18n } = useTranslation("procurement");
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
@@ -112,7 +113,12 @@ export function ReceivePoDialog({ open, onOpenChange, projectId, po }: ReceivePo
       const doc = await docRes.json();
 
       setDeliveryNote({ id: doc.id, name: doc.fileName || doc.name });
-      toast({ title: t("receive_po.toasts.upload_success_title"), description: t("receive_po.toasts.upload_success_desc", { folder: folder.name }) });
+      toast({
+        title: t("receive_po.toasts.upload_success_title"),
+        description: t("receive_po.toasts.upload_success_desc", {
+          folder: formatBilingualFolderName(folder.name, i18n.language),
+        }),
+      });
     } catch (e: any) {
       toast({
         title: t("receive_po.errors.upload_title"),

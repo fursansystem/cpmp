@@ -1,9 +1,11 @@
 import { useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Folder, ChevronRight, LayoutGrid } from "lucide-react";
 import { type ProjectFolder, type Document } from "@shared/schema";
+import { formatBilingualFolderName } from "@shared/document-metadata";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
@@ -19,6 +21,9 @@ interface FolderMoveDialogProps {
 
 export function FolderMoveDialog({ items, isOpen, onClose, onMove, currentFolders }: FolderMoveDialogProps) {
   const { toast } = useToast();
+  const { i18n } = useTranslation();
+  const lang = (i18n.language || "ar").toLowerCase().startsWith("ar") ? "ar" : "en";
+  const isAr = lang === "ar";
   const [targetFolderId, setTargetFolderId] = useState<string | null>(null);
   const [isMoving, setIsMoving] = useState(false);
 
@@ -70,7 +75,7 @@ export function FolderMoveDialog({ items, isOpen, onClose, onMove, currentFolder
           style={{ paddingLeft: `${(level + 1) * 16}px` }}
         >
           <Folder className={cn("h-4 w-4 shrink-0", isSelected ? "text-primary-foreground" : "text-primary opacity-60")} />
-          <span className="truncate">{folder.name}</span>
+          <span className="truncate">{formatBilingualFolderName(folder.name, lang)}</span>
         </button>
         {currentFolders
           .filter(f => f.parentId === folder.id)
@@ -81,11 +86,20 @@ export function FolderMoveDialog({ items, isOpen, onClose, onMove, currentFolder
 
   if (items.length === 0) return null;
 
+  const sortedRootFolders = [...currentFolders.filter(f => !f.parentId)].sort((a, b) => {
+    const aNum = /^\d{2}\s*-/.test(a.name);
+    const bNum = /^\d{2}\s*-/.test(b.name);
+    if (aNum && bNum) return a.name.localeCompare(b.name, "en");
+    if (aNum && !bNum) return -1;
+    if (!aNum && bNum) return 1;
+    return a.name.localeCompare(b.name);
+  });
+
   return (
     <Dialog open={isOpen} onOpenChange={onClose}>
       <DialogContent className="max-w-sm h-[500px] flex flex-col p-0 overflow-hidden shadow-2xl border-none">
         <DialogHeader className="p-5 border-b">
-          <DialogTitle>Move to Folder</DialogTitle>
+          <DialogTitle>{isAr ? "نقل إلى مجلد" : "Move to Folder"}</DialogTitle>
         </DialogHeader>
         
         <ScrollArea className="flex-1 p-4 shadow-inner bg-muted/5">
@@ -100,17 +114,15 @@ export function FolderMoveDialog({ items, isOpen, onClose, onMove, currentFolder
               )}
             >
               <LayoutGrid className={cn("h-4 w-4", targetFolderId === null ? "text-primary-foreground" : "text-primary opacity-60")} />
-              <span>Project Root</span>
+              <span>{isAr ? "الصفحة الرئيسية" : "Project Root"}</span>
             </button>
-            {currentFolders
-              .filter(f => !f.parentId)
-              .map(folder => <FolderItem key={folder.id} folder={folder} />)}
+            {sortedRootFolders.map(folder => <FolderItem key={folder.id} folder={folder} />)}
           </div>
         </ScrollArea>
 
         <DialogFooter className="p-5 border-t flex items-center justify-end gap-3">
           <Button variant="ghost" onClick={onClose} size="sm">
-            Cancel
+            {isAr ? "إلغاء" : "Cancel"}
           </Button>
           <Button
             onClick={handleMove}
@@ -118,7 +130,7 @@ export function FolderMoveDialog({ items, isOpen, onClose, onMove, currentFolder
             size="sm"
             className="px-6 rounded-lg font-bold"
           >
-            {isMoving ? "Moving..." : "Move Here"}
+            {isMoving ? (isAr ? "جاري النقل..." : "Moving...") : (isAr ? "نقل إلى هنا" : "Move Here")}
           </Button>
         </DialogFooter>
       </DialogContent>

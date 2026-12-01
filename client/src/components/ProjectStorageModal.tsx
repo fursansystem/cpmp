@@ -1,4 +1,5 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
+import { useTranslation } from "react-i18next";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -6,6 +7,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Folder, File, ChevronRight, Search, LayoutGrid, List, Check, Link2, Filter, FileText, ChevronDown, ExternalLink, Upload, Trash2, ChevronsUpDown } from "lucide-react";
 import { useLocation } from "wouter";
 import { type ProjectFolder, type Document } from "@shared/schema";
+import { formatBilingualFolderName, matchesDocumentSearch } from "@shared/document-metadata";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -39,13 +41,28 @@ export function ProjectStorageModal({
   suggestions = [],
   skipLabels = false
 }: ProjectStorageModalProps) {
+  const PAGE_SIZE = 60;
   const [step, setStep] = useState<1 | 2>(1);
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
+  const [searchInput, setSearchInput] = useState("");
+  const [appliedSearchQuery, setAppliedSearchQuery] = useState("");
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
+
+  const handleSubmitSearch = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setAppliedSearchQuery(searchInput.trim());
+  };
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [currentFolderId, appliedSearchQuery, categoryFilter]);
   const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(new Set());
   const [docTitles, setDocTitles] = useState<Record<string, string>>({});
   const [_, setLocation] = useLocation();
+  const { i18n } = useTranslation();
+  const lang = (i18n.language || "ar").toLowerCase().startsWith("ar") ? "ar" : "en";
+  const isAr = lang === "ar";
   const { toast } = useToast();
   const [isUploadDialogOpen, setIsUploadDialogOpen] = useState(false);
 
@@ -67,12 +84,10 @@ export function ProjectStorageModal({
   // Derived state: Documents in current folder (or all if searching)
   const filteredDocs = useMemo(() => {
     let docs = allDocuments;
+    const q = appliedSearchQuery.trim();
 
-    if (searchQuery) {
-      docs = docs.filter(d => 
-        d.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
-        (d.fileName && d.fileName.toLowerCase().includes(searchQuery.toLowerCase()))
-      );
+    if (q) {
+      docs = docs.filter(d => matchesDocumentSearch(d, q));
     } else {
       docs = docs.filter(d => (d.folderId || null) === (currentFolderId || null));
     }
@@ -88,7 +103,9 @@ export function ProjectStorageModal({
       const dateB = isNaN(d2) ? 0 : d2;
       return dateB - dateA;
     });
-  }, [allDocuments, currentFolderId, searchQuery, categoryFilter]);
+  }, [allDocuments, currentFolderId, appliedSearchQuery, categoryFilter]);
+
+  const visibleDocs = useMemo(() => filteredDocs.slice(0, visibleCount), [filteredDocs, visibleCount]);
 
   const toggleSelect = (id: string) => {
     setSelectedDocIds(prev => {
@@ -156,7 +173,8 @@ export function ProjectStorageModal({
         <button
           onClick={() => {
             setCurrentFolderId(folder.id);
-            setSearchQuery("");
+            setSearchInput("");
+            setAppliedSearchQuery("");
           }}
           className={cn(
             "flex items-center gap-2 px-3 py-1.5 text-sm transition-colors rounded-md group text-start w-full",
@@ -169,7 +187,9 @@ export function ProjectStorageModal({
           ) : (
             <Folder className={cn("h-4 w-4 shrink-0", isSelected ? "fill-primary/20 text-primary" : "text-muted-foreground/50")} />
           )}
-          <span className="truncate">{folder.name}</span>
+          <span className="truncate" title={formatBilingualFolderName(folder.name, lang)}>
+            {formatBilingualFolderName(folder.name, lang)}
+          </span>
           {isSelected && <div className="ms-auto w-1 h-4 bg-primary rounded-full transition-all" />}
         </button>
         {folders
@@ -245,15 +265,16 @@ export function ProjectStorageModal({
                   <button
                     onClick={() => {
                       setCurrentFolderId(null);
-                      setSearchQuery("");
+                      setSearchInput("");
+                      setAppliedSearchQuery("");
                     }}
                     className={cn(
                       "flex items-center gap-2.5 px-3 py-2 text-sm transition-all rounded-lg w-full text-start font-medium group",
-                      currentFolderId === null && !searchQuery ? "bg-primary text-primary-foreground shadow-lg shadow-primary/20 scale-[1.02]" : "text-muted-foreground hover:bg-muted/80"
+                      currentFolderId === null && !appliedSearchQuery ? "bg-primary text-primary-foreground shadow-lg shadow-primary/20 scale-[1.02]" : "text-muted-foreground hover:bg-muted/80"
                     )}
                   >
-                    <LayoutGrid className={cn("h-4 w-4", currentFolderId === null && !searchQuery ? "text-white" : "text-muted-foreground/50")} />
-                    Project Root
+                    <LayoutGrid className={cn("h-4 w-4", currentFolderId === null && !appliedSearchQuery ? "text-white" : "text-muted-foreground/50")} />
+                    {isAr ? "الصفحة الرئيسية" : "Project Root"}
                   </button>
                 </div>
                 <Separator className="bg-muted-foreground/5 mx-4 w-auto" />
@@ -261,7 +282,14 @@ export function ProjectStorageModal({
                   <div className="space-y-0.5">
                     {folders
                       .filter(f => !f.parentId)
-                      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+                      .sort((a, b) => {
+                        const aNum = /^\d{2}\s*-/.test(a.name);
+                        const bNum = /^\d{2}\s*-/.test(b.name);
+                        if (aNum && bNum) return a.name.localeCompare(b.name, "en");
+                        if (aNum && !bNum) return -1;
+                        if (!aNum && bNum) return 1;
+                        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+                      })
                       .map(folder => <FolderTreeItem key={folder.id} folder={folder} />)}
                   </div>
                 </ScrollArea>
@@ -272,15 +300,33 @@ export function ProjectStorageModal({
                 {/* Filters Header */}
                 <div className="p-4 border-b bg-background flex flex-col gap-3 shadow-sm z-10">
                   <div className="flex items-center gap-3">
-                    <div className="relative flex-1 group">
-                      <Search className="absolute start-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground group-focus-within:text-primary transition-colors" />
-                      <Input
-                        placeholder="Search documents by name..."
-                        className="ps-10 h-10 border-muted/50 bg-muted/20 focus-visible:ring-primary focus-visible:bg-background transition-all"
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                      />
-                    </div>
+                    <form onSubmit={handleSubmitSearch} className="flex items-center gap-2 flex-1">
+                      <div className="flex items-center gap-2.5 flex-1 h-10 px-3.5 border border-muted/50 bg-muted/20 focus-within:ring-2 focus-within:ring-primary focus-within:bg-background transition-all rounded-xl">
+                        <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
+                        <input
+                          type="text"
+                          placeholder={isAr ? "اكتب للبحث ثم اضغط Enter..." : "Type to search, then press Enter..."}
+                          className="w-full min-w-0 bg-transparent border-0 outline-none text-sm placeholder:text-muted-foreground"
+                          value={searchInput}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setSearchInput(val);
+                            if (val === "" && appliedSearchQuery !== "") {
+                              setAppliedSearchQuery("");
+                            }
+                          }}
+                        />
+                      </div>
+                      <Button
+                        type="submit"
+                        size="sm"
+                        variant={searchInput.trim() !== appliedSearchQuery ? "default" : "secondary"}
+                        className="h-10 px-4 rounded-xl text-xs font-bold gap-1.5 shrink-0"
+                      >
+                        <Search className="h-3.5 w-3.5" />
+                        {isAr ? "بحث" : "Search"}
+                      </Button>
+                    </form>
                     <Select value={categoryFilter} onValueChange={setCategoryFilter}>
                       <SelectTrigger className="w-[180px] h-10 border-muted/50 bg-background/50">
                         <div className="flex items-center gap-2 text-xs font-semibold">
@@ -320,8 +366,9 @@ export function ProjectStorageModal({
                     </div>
                   ) : (
                     <div className="p-2 space-y-1">
-                      {filteredDocs.length > 0 ? (
-                        filteredDocs.map(doc => {
+                      {visibleDocs.length > 0 ? (
+                        <>
+                        {visibleDocs.map(doc => {
                           const isSelected = selectedDocIds.has(doc.id);
                           return (
                             <div
@@ -383,7 +430,25 @@ export function ProjectStorageModal({
                               </div>
                             </div>
                           );
-                        })
+                        })}
+                        {filteredDocs.length > visibleCount && (
+                          <div className="flex items-center justify-center gap-3 py-3">
+                            <span className="text-xs text-muted-foreground">
+                              {isAr
+                                ? `عرض ${visibleDocs.length} من أصل ${filteredDocs.length}`
+                                : `Showing ${visibleDocs.length} of ${filteredDocs.length}`}
+                            </span>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}
+                            >
+                              {isAr ? `عرض المزيد (+${Math.min(PAGE_SIZE, filteredDocs.length - visibleCount)})` : `Load More (+${Math.min(PAGE_SIZE, filteredDocs.length - visibleCount)})`}
+                            </Button>
+                          </div>
+                        )}
+                        </>
                       ) : (
                         <div className="flex flex-col items-center justify-center py-24 text-muted-foreground gap-5">
                           <div className="relative">
@@ -576,7 +641,12 @@ export function ProjectStorageModal({
         <DialogHeader>
           <DialogTitle>Upload Documents</DialogTitle>
           <DialogDescription>
-            Select files to upload into <span className="font-bold text-primary">{folders.find(f => f.id === currentFolderId)?.name || "Project Root"}</span>
+            {isAr ? "اختر الملفات للرفع داخل " : "Select files to upload into "}
+            <span className="font-bold text-primary">
+              {currentFolderId
+                ? formatBilingualFolderName(folders.find(f => f.id === currentFolderId)?.name, lang)
+                : (isAr ? "الصفحة الرئيسية" : "Project Root")}
+            </span>
           </DialogDescription>
         </DialogHeader>
         <div className="py-6 min-h-[300px]">

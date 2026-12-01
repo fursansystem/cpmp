@@ -1,11 +1,29 @@
 import { useParams, useLocation } from "wouter";
+import { useTranslation } from "react-i18next";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { type Project, type Document, type ProjectFolder } from "@shared/schema";
+import {
+  DOCUMENT_MODULES,
+  DOCUMENT_TYPE_INFO,
+  DOCUMENT_TYPES,
+  formatBilingualFolderName,
+  getDocumentMetadata,
+  getDocumentModuleLabel,
+  getDocumentModules,
+  getDocumentTypeLabel,
+  getDocumentTypes,
+  getPrimaryUsage,
+  isDocumentLocked,
+  matchesDocumentSearch,
+  type DocumentModule,
+  type DocumentTypeKey,
+} from "@shared/document-metadata";
 import { ProjectStorageModal } from "@/components/ProjectStorageModal";
-import { Folder, File, ChevronRight, Search, LayoutGrid, List, Check, Link2, Filter, Plus, Upload, MoreVertical, Trash2, Edit2, Move, LayoutDashboard, ArrowLeft, Download, Loader2, X } from "lucide-react";
-import { useState, useMemo } from "react";
+import { Folder, File, ChevronRight, Search, LayoutGrid, List, Check, Link2, Filter, Plus, Upload, MoreVertical, Trash2, Edit2, Move, LayoutDashboard, ArrowLeft, Download, Loader2, X, Lock, RefreshCw, ExternalLink, FolderTree } from "lucide-react";
+import { useState, useMemo, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Badge } from "@/components/ui/badge";
@@ -36,6 +54,9 @@ import {
 export default function ProjectStorage() {
   const { projectId } = useParams();
   const [, navigate] = useLocation();
+  const { i18n } = useTranslation();
+  const lang = (i18n.language || "ar").toLowerCase().startsWith("ar") ? "ar" : "en";
+  const isAr = lang === "ar";
   const { toast } = useToast();
   const { user } = useAuth();
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
@@ -47,7 +68,23 @@ export default function ProjectStorage() {
     return url;
   };
 
-  const [searchQuery, setSearchQuery] = useState("");
+  const PAGE_SIZE = 60;
+  const [searchInput, setSearchInput] = useState("");
+  const [appliedSearchQuery, setAppliedSearchQuery] = useState("");
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [selectedModule, setSelectedModule] = useState<DocumentModule | "all">("all");
+  const [selectedDocType, setSelectedDocType] = useState<DocumentTypeKey | "all">("all");
+
+  const handleSubmitSearch = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setAppliedSearchQuery(searchInput.trim());
+  };
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [currentFolderId, appliedSearchQuery, selectedModule, selectedDocType]);
+  const [isSyncDialogOpen, setIsSyncDialogOpen] = useState(false);
+  const [reorganizeExisting, setReorganizeExisting] = useState(false);
   const [isFolderDialogOpen, setIsFolderDialogOpen] = useState(false);
   const [isUploadDialogOpen, setIsUploadDialogOpen] = useState(false);
   const [isMetadataDialogOpen, setIsMetadataDialogOpen] = useState(false);
@@ -127,19 +164,99 @@ export default function ProjectStorage() {
     return list;
   }, [folders, currentFolderId]);
 
-  const filteredFolders = useMemo(() => folders
-    .filter(f => (f.parentId || null) === (currentFolderId || null))
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()), [folders, currentFolderId]);
+  const isFilterActive = Boolean(
+    appliedSearchQuery.trim() || selectedModule !== "all" || selectedDocType !== "all",
+  );
 
-  const filteredDocs = useMemo(() => documents.filter(d =>
-    (d.folderId || null) === (currentFolderId || null) &&
-    (d.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (d.fileName && d.fileName.toLowerCase().includes(searchQuery.toLowerCase())))
-  ).sort((a, b) => {
-    const dateA = a.uploadDate ? new Date(a.uploadDate).getTime() : 0;
-    const dateB = b.uploadDate ? new Date(b.uploadDate).getTime() : 0;
-    return dateB - dateA;
-  }), [documents, currentFolderId, searchQuery]);
+  // Pre-build a fast lowercase search haystack once per documents fetch so filtering 4,000+ docs takes < 2ms
+  const docSearchIndex = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const d of documents) {
+      const meta = getDocumentMetadata((d as any).metadata);
+      const parts: string[] = [
+        d.name || "",
+        (d as any).fileName || "",
+        d.category || "",
+        ...(Array.isArray(d.tags) ? d.tags.map(String) : []),
+      ];
+      if (meta.origin?.docType) {
+        const info = DOCUMENT_TYPE_INFO[meta.origin.docType];
+        if (info) parts.push(info.labelAr, info.labelEn);
+      }
+      for (const u of meta.usages ?? []) {
+        if (u.entityRef) parts.push(u.entityRef);
+        if (u.partyName) parts.push(u.partyName);
+        const info = DOCUMENT_TYPE_INFO[u.docType];
+        if (info) parts.push(info.labelAr, info.labelEn);
+      }
+      map.set(d.id, parts.join(" ").toLowerCase());
+    }
+    return map;
+  }, [documents]);
+
+  const folderNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of folders) map.set(f.id, formatBilingualFolderName(f.name, lang));
+    return map;
+  }, [folders, lang]);
+
+  const availableDocTypes = useMemo(() => {
+    if (selectedModule === "all") return [...DOCUMENT_TYPES];
+    return DOCUMENT_TYPES.filter((dt) => DOCUMENT_TYPE_INFO[dt].module === selectedModule);
+  }, [selectedModule]);
+
+  const filteredFolders = useMemo(() => {
+    if (selectedModule !== "all" || selectedDocType !== "all") {
+      return [];
+    }
+    const q = appliedSearchQuery.trim().toLowerCase();
+    const list = q
+      ? folders.filter(
+          (f) =>
+            f.name.toLowerCase().includes(q) ||
+            formatBilingualFolderName(f.name, lang).toLowerCase().includes(q),
+        )
+      : folders.filter((f) => (f.parentId || null) === (currentFolderId || null));
+
+    return [...list].sort((a, b) => {
+      const aNum = /^\d{2}\s*-/.test(a.name);
+      const bNum = /^\d{2}\s*-/.test(b.name);
+      if (aNum && bNum) return a.name.localeCompare(b.name, "en");
+      if (aNum && !bNum) return -1;
+      if (!aNum && bNum) return 1;
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+  }, [folders, currentFolderId, appliedSearchQuery, selectedModule, selectedDocType, lang]);
+
+  const filteredDocs = useMemo(() => {
+    const q = appliedSearchQuery.trim().toLowerCase();
+    return documents
+      .filter((d) => {
+        if (!isFilterActive) {
+          return (d.folderId || null) === (currentFolderId || null);
+        }
+        if (selectedModule !== "all" && !getDocumentModules(d).includes(selectedModule)) {
+          return false;
+        }
+        if (selectedDocType !== "all" && !getDocumentTypes(d).includes(selectedDocType)) {
+          return false;
+        }
+        if (q) {
+          const hay = docSearchIndex.get(d.id);
+          if (hay !== undefined) {
+            if (!hay.includes(q)) return false;
+          } else if (!matchesDocumentSearch(d, q)) {
+            return false;
+          }
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const dateA = a.uploadDate ? new Date(a.uploadDate).getTime() : 0;
+        const dateB = b.uploadDate ? new Date(b.uploadDate).getTime() : 0;
+        return dateB - dateA;
+      });
+  }, [documents, currentFolderId, isFilterActive, selectedModule, selectedDocType, appliedSearchQuery, docSearchIndex]);
 
   const combinedItems = useMemo(() => {
     const items = [
@@ -155,9 +272,15 @@ export default function ProjectStorage() {
     return items.sort((a, b) => {
       if (a.type === 'folder' && b.type !== 'folder') return -1;
       if (a.type !== 'folder' && b.type === 'folder') return 1;
+      if (a.type === 'folder' && b.type === 'folder') return 0; // preserve 01..07 folder order
       return b.sortDate - a.sortDate;
     });
   }, [filteredFolders, filteredDocs]);
+
+  const visibleItems = useMemo(
+    () => combinedItems.slice(0, visibleCount),
+    [combinedItems, visibleCount],
+  );
 
   const { data: previewDocDetail, isLoading: previewDocLoading } = useQuery<Document>({
     queryKey: ["/api/documents", previewDoc?.id],
@@ -348,7 +471,44 @@ export default function ProjectStorage() {
         title: "Items deleted successfully",
         description: "The selected files and folders have been removed.",
       });
-    }
+    },
+    onError: (error: Error) => {
+      toast({
+        title: "تعذر حذف العناصر",
+        description: error.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const syncArchiveMutation = useMutation({
+    mutationFn: async (opts: { reorganizeExisting: boolean }) => {
+      const res = await apiRequest("POST", `/api/projects/${projectId}/storage/sync-archive`, opts);
+      return (await res.json()) as {
+        success: boolean;
+        archivedNew: number;
+        enrichedExisting: number;
+        movedCount: number;
+      };
+    },
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: [`/api/projects/${projectId}/storage`] });
+      queryClient.invalidateQueries({ queryKey: [`/api/projects/${projectId}/tags`] });
+      setIsSyncDialogOpen(false);
+      toast({
+        title: isAr ? "تمت مزامنة وتنظيم الأرشيف بنجاح" : "Archive synced & organized",
+        description: isAr
+          ? `أرشفة ${res.archivedNew} ملف جديد • تحديث بيانات ${res.enrichedExisting} ملف • نقل ${res.movedCount} ملف إلى مجلداته القياسية`
+          : `Archived ${res.archivedNew} new • Updated ${res.enrichedExisting} • Moved ${res.movedCount} to standard folders`,
+      });
+    },
+    onError: (error: Error) => {
+      toast({
+        title: isAr ? "تعذر مزامنة الأرشيف" : "Archive sync failed",
+        description: error.message,
+        variant: "destructive",
+      });
+    },
   });
 
   const bulkMoveMutation = useMutation({
@@ -403,6 +563,22 @@ export default function ProjectStorage() {
             <Badge variant="outline" className="bg-muted/50 text-muted-foreground border-muted-foreground/20 rounded-lg px-3 py-1 font-bold text-[10px] items-center gap-2">
               View Only Mode
             </Badge>
+          )}
+          {canManageStorage && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setIsSyncDialogOpen(true)}
+              className="rounded-xl font-bold border-primary/30 text-primary hover:bg-primary/5"
+              disabled={syncArchiveMutation.isPending}
+            >
+              {syncArchiveMutation.isPending ? (
+                <Loader2 className="w-4 h-4 me-2 animate-spin" />
+              ) : (
+                <FolderTree className="w-4 h-4 me-2" />
+              )}
+              {isAr ? "مزامنة وتنظيم الأرشيف" : "Sync & Organize Archive"}
+            </Button>
           )}
           <Button
             variant="outline"
@@ -462,7 +638,7 @@ export default function ProjectStorage() {
                   currentFolderId === null ? "text-primary bg-primary/5 px-2 py-1 rounded-md" : "text-muted-foreground"
                 )}
               >
-                Project Root
+                {isAr ? "الصفحة الرئيسية" : "Project Root"}
               </button>
               {breadcrumbs.map((f, i) => (
                 <div key={f.id} className="flex items-center gap-2 min-w-0">
@@ -474,23 +650,119 @@ export default function ProjectStorage() {
                       currentFolderId === f.id ? "text-primary bg-primary/5 px-2 py-1 rounded-md" : "text-muted-foreground"
                     )}
                   >
-                    {f.name}
+                    {formatBilingualFolderName(f.name, lang)}
                   </button>
                 </div>
               ))}
             </div>
-            <div className="flex items-center gap-3">
-              <div className="relative w-64 group">
-                <Search className="absolute start-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground group-focus-within:text-primary transition-colors" />
-                <Input
-                  placeholder="Search storage..."
-                  className="ps-9 h-9 border-muted/50 bg-muted/20 focus-visible:ring-primary focus-visible:bg-background transition-all rounded-xl text-[11px] font-medium"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                />
-              </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <Select
+                value={selectedModule}
+                onValueChange={(val) => {
+                  const next = val as DocumentModule | "all";
+                  setSelectedModule(next);
+                  if (
+                    next !== "all" &&
+                    selectedDocType !== "all" &&
+                    DOCUMENT_TYPE_INFO[selectedDocType].module !== next
+                  ) {
+                    setSelectedDocType("all");
+                  }
+                }}
+              >
+                <SelectTrigger className="h-9 w-44 rounded-xl text-[11px] font-bold bg-muted/20 border-muted/50">
+                  <SelectValue placeholder={isAr ? "كل الأقسام" : "All Modules"} />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{isAr ? "كل الأقسام" : "All Modules"}</SelectItem>
+                  {DOCUMENT_MODULES.map((mod) => (
+                    <SelectItem key={mod} value={mod}>
+                      {getDocumentModuleLabel(mod, lang)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+
+              <Select
+                value={selectedDocType}
+                onValueChange={(val) => setSelectedDocType(val as DocumentTypeKey | "all")}
+              >
+                <SelectTrigger className="h-9 w-48 rounded-xl text-[11px] font-bold bg-muted/20 border-muted/50">
+                  <SelectValue placeholder={isAr ? "كل أنواع المستندات" : "All Document Types"} />
+                </SelectTrigger>
+                <SelectContent className="max-h-72">
+                  <SelectItem value="all">{isAr ? "كل أنواع المستندات" : "All Document Types"}</SelectItem>
+                  {availableDocTypes.map((dt) => (
+                    <SelectItem key={dt} value={dt}>
+                      {getDocumentTypeLabel(dt, lang)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+
+              <form onSubmit={handleSubmitSearch} className="flex items-center gap-1.5">
+                <div className="flex items-center gap-2 w-64 h-9 px-3 border border-muted/50 bg-muted/20 focus-within:ring-2 focus-within:ring-primary focus-within:bg-background transition-all rounded-xl">
+                  <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
+                  <input
+                    type="text"
+                    placeholder={
+                      isAr
+                        ? "اكتب للبحث ثم اضغط Enter..."
+                        : "Type to search, then press Enter..."
+                    }
+                    className="w-full min-w-0 bg-transparent border-0 outline-none text-[11px] font-medium placeholder:text-muted-foreground"
+                    value={searchInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSearchInput(val);
+                      if (val === "" && appliedSearchQuery !== "") {
+                        setAppliedSearchQuery("");
+                      }
+                    }}
+                  />
+                  {searchInput && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchInput("");
+                        setAppliedSearchQuery("");
+                      }}
+                      className="text-muted-foreground hover:text-foreground shrink-0"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant={searchInput.trim() !== appliedSearchQuery ? "default" : "secondary"}
+                  className="h-9 px-3.5 rounded-xl text-[11px] font-bold gap-1.5 shrink-0"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  {isAr ? "بحث" : "Search"}
+                </Button>
+              </form>
             </div>
           </div>
+
+          {isFilterActive && (
+            <div className="px-8 py-2 bg-primary/5 border-b text-xs flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-primary font-bold">
+                <Filter className="w-3.5 h-3.5" />
+                <span>
+                  {isAr
+                    ? `بحث موحّد عبر جميع مجلدات المشروع — تم العثور على ${filteredDocs.length} مستند`
+                    : `Global search across all folders — found ${filteredDocs.length} documents`}
+                </span>
+              </div>
+              <span className="text-[11px] text-muted-foreground">
+                {isAr
+                  ? "يشمل البحث الاسم، الوسوم، المقاول/المورد، وأرقام العقود وعروض الأسعار"
+                  : "Searches file name, tags, contractor/supplier, contract & RFQ numbers"}
+              </span>
+            </div>
+          )}
 
           <ScrollArea className="flex-1 px-8 py-6">
             {isLoading ? (
@@ -501,7 +773,7 @@ export default function ProjectStorage() {
               </div>
             ) : (
               <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-x-6 gap-y-8">
-                {combinedItems.map(item => (
+                {visibleItems.map(item => (
                   item.type === 'folder' ? (
                     <Card
                       key={item.id}
@@ -537,8 +809,11 @@ export default function ProjectStorage() {
                             <Folder className="w-14 h-14 text-primary fill-primary/10 group-hover:fill-primary/20 transition-all" />
                           )}
                         </div>
-                        <span className="text-[11px] font-bold text-center truncate w-full px-2 text-foreground/80 group-hover:text-primary transition-colors">
-                          {item.name}
+                        <span
+                          title={formatBilingualFolderName(item.name, lang)}
+                          className="text-[11px] font-bold text-center truncate w-full px-2 text-foreground/80 group-hover:text-primary transition-colors"
+                        >
+                          {formatBilingualFolderName(item.name, lang)}
                         </span>
                       </div>
                       <div className="absolute top-2 end-2 z-10 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -569,7 +844,16 @@ export default function ProjectStorage() {
                         </DropdownMenu>
                       </div>
                     </Card>
-                  ) : (
+                  ) : (() => {
+                    const meta = getDocumentMetadata((item as any).metadata);
+                    const primaryUsage = getPrimaryUsage(item as any);
+                    const usagesCount = meta.usages?.length ?? 0;
+                    const locked = isDocumentLocked(item as any);
+                    const docTypeKey = meta.origin?.docType || primaryUsage?.docType || "general";
+                    const typeInfo = DOCUMENT_TYPE_INFO[docTypeKey];
+                    const docFolderName = (item as any).folderId ? folderNameById.get((item as any).folderId) : null;
+
+                    return (
                     <Card
                       key={item.id}
                       className={cn(
@@ -587,39 +871,66 @@ export default function ProjectStorage() {
                           className="rounded h-5 w-5 bg-background shadow-sm border-muted-foreground/30 data-[state=checked]:bg-primary data-[state=checked]:border-primary"
                         />
                       </div>
+                      {locked && (
+                        <div
+                          title={
+                            isAr
+                              ? "مستند مؤرشف ومقفل — مرتبط بعقد مغلق أو سجل مالي/فحص معتمد"
+                              : "Locked archived document — linked to a closed contract or approved record"
+                          }
+                          className="absolute top-3 start-3 z-10 group-hover:opacity-0 transition-opacity bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 rounded-full p-1"
+                        >
+                          <Lock className="w-3 h-3" />
+                        </div>
+                      )}
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
                           <button className="absolute top-4 end-4 z-10 opacity-0 group-hover:opacity-100 transition-all hover:bg-muted p-1 rounded-full bg-background/80 shadow-md scale-90">
                             <MoreVertical className="w-3.5 h-3.5" />
                           </button>
                         </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end" className="w-48 rounded-xl shadow-xl">
-                          <DropdownMenuItem onClick={() => {
-                            setEditingItem(item as any);
-                            setEditingItemName(item.name);
-                          }} className="font-bold py-2.5 px-3.5 rounded-lg text-xs" disabled={!canManageStorage}>
-                            <Edit2 className="w-3.5 h-3.5 me-2.5 text-primary" />
-                            Rename
-                          </DropdownMenuItem>
+                        <DropdownMenuContent align="end" className="w-52 rounded-xl shadow-xl">
                           <DropdownMenuItem onClick={() => setPreviewDoc(item as any)} className="font-bold py-2.5 px-3.5 rounded-lg text-xs">
                             <Search className="w-3.5 h-3.5 me-2.5 text-primary" />
-                            Preview
+                            {isAr ? "معاينة" : "Preview"}
                           </DropdownMenuItem>
+                          {primaryUsage?.linkUrl && (
+                            <DropdownMenuItem
+                              onClick={() => navigate(primaryUsage.linkUrl!)}
+                              className="font-bold py-2.5 px-3.5 rounded-lg text-xs text-primary"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5 me-2.5 text-primary" />
+                              {isAr ? "فتح السجل المرتبط" : "Open Linked Record"}
+                            </DropdownMenuItem>
+                          )}
                           <DropdownMenuItem onClick={() => {
                             setEditingItem(item as any);
                             setIsMetadataDialogOpen(true);
                           }} className="font-bold py-2.5 px-3.5 rounded-lg text-xs text-muted-foreground" disabled={!canManageStorage}>
                             <Filter className="w-3.5 h-3.5 me-2.5 text-primary" />
-                            Edit Tags & Category
+                            {isAr ? "البيانات والربط (Metadata)" : "Metadata & Links"}
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => {
+                            setEditingItem(item as any);
+                            setEditingItemName(item.name);
+                          }} className="font-bold py-2.5 px-3.5 rounded-lg text-xs" disabled={!canManageStorage}>
+                            <Edit2 className="w-3.5 h-3.5 me-2.5 text-primary" />
+                            {isAr ? "إعادة التسمية" : "Rename"}
                           </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => setMovingItem(item as any)} className="font-bold py-2.5 px-3.5 rounded-lg text-xs text-muted-foreground" disabled={!canManageStorage}>
                             <Move className="w-3.5 h-3.5 me-2.5 text-primary" />
-                            Move to Folder
+                            {isAr ? "نقل إلى مجلد" : "Move to Folder"}
                           </DropdownMenuItem>
                           <DropdownMenuSeparator />
-                          <DropdownMenuItem onClick={() => setDeletingItem(item as any)} className="font-bold py-2.5 px-3.5 rounded-lg text-xs text-destructive hover:bg-destructive/10" disabled={!canDeleteItems}>
-                            <Trash2 className="w-3.5 h-3.5 me-2.5" />
-                            Delete File
+                          <DropdownMenuItem
+                            onClick={() => setDeletingItem(item as any)}
+                            className="font-bold py-2.5 px-3.5 rounded-lg text-xs text-destructive hover:bg-destructive/10"
+                            disabled={!canDeleteItems || locked}
+                          >
+                            {locked ? <Lock className="w-3.5 h-3.5 me-2.5" /> : <Trash2 className="w-3.5 h-3.5 me-2.5" />}
+                            {locked
+                              ? (isAr ? "مقفل (أرشيف معتمد)" : "Locked (Approved Archive)")
+                              : (isAr ? "حذف الملف" : "Delete File")}
                           </DropdownMenuItem>
                         </DropdownMenuContent>
                       </DropdownMenu>
@@ -649,21 +960,38 @@ export default function ProjectStorage() {
                           {(item as any).fileName || item.name}
                         </span>
                         <div className="flex flex-wrap justify-center gap-1 mt-1">
+                          {docTypeKey !== "general" && typeInfo && (
+                            <Badge variant="secondary" className="text-[8px] py-0 px-1.5 h-4 font-bold bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/20 max-w-full truncate">
+                              {getDocumentTypeLabel(docTypeKey, lang)}
+                            </Badge>
+                          )}
+                          {(primaryUsage?.partyName || primaryUsage?.entityRef) && (
+                            <Badge variant="outline" className="text-[8px] py-0 px-1.5 h-4 font-bold bg-blue-500/5 text-blue-700 dark:text-blue-300 border-blue-500/20 max-w-[120px] truncate">
+                              {primaryUsage.partyName || primaryUsage.entityRef}
+                            </Badge>
+                          )}
+                          {usagesCount > 1 && (
+                            <Badge variant="outline" className="text-[8px] py-0 px-1.5 h-4 font-bold bg-violet-500/10 text-violet-700 dark:text-violet-300 border-violet-500/20 gap-0.5">
+                              <Link2 className="w-2.5 h-2.5" />
+                              {usagesCount}
+                            </Badge>
+                          )}
+                          {isFilterActive && docFolderName && (
+                            <Badge variant="outline" className="text-[8px] py-0 px-1.5 h-4 font-medium text-muted-foreground max-w-[120px] truncate">
+                              {docFolderName}
+                            </Badge>
+                          )}
                           <Badge variant="outline" className="text-[8px] py-0 px-1.5 h-3.5 font-extrabold tracking-tighter opacity-70 group-hover:opacity-100 uppercase bg-muted/50 border-transparent">
                             {(item as any).type}
                           </Badge>
                           <Badge variant="outline" className="text-[8px] py-0 px-1.5 h-3.5 font-bold tracking-tighter opacity-70 group-hover:opacity-100 bg-primary/5 text-primary border-primary/20">
                             {formatFileSize((item as any).size || (item as any).fileSize)}
                           </Badge>
-                          {(item as any).tags?.slice(0, 2).map((tag: any) => (
-                            <Badge key={tag} className="text-[8px] py-0 px-1.5 h-3.5 font-bold tracking-tighter opacity-50 group-hover:opacity-100">
-                              {tag}
-                            </Badge>
-                          ))}
                         </div>
                       </div>
                     </Card>
-                  )
+                    );
+                  })()
                 ))}
 
                 {combinedItems.length === 0 && (
@@ -671,8 +999,44 @@ export default function ProjectStorage() {
                     <div className="bg-muted p-10 rounded-full mb-6">
                       <Folder className="w-16 h-16 text-muted-foreground" />
                     </div>
-                    <h3 className="font-display font-bold text-lg">No Items Found</h3>
-                    <p className="text-sm font-medium">This folder is empty or matches no search terms</p>
+                    <h3 className="font-display font-bold text-lg">
+                      {isAr ? "لا توجد عناصر" : "No Items Found"}
+                    </h3>
+                    <p className="text-sm font-medium">
+                      {isAr ? "هذا المجلد فارغ أو لا توجد نتائج مطابقة للبحث" : "This folder is empty or matches no search terms"}
+                    </p>
+                  </div>
+                )}
+
+                {combinedItems.length > visibleCount && (
+                  <div className="col-span-full flex flex-col sm:flex-row items-center justify-center gap-3 pt-4 pb-8">
+                    <span className="text-xs font-medium text-muted-foreground">
+                      {isAr
+                        ? `يتم عرض ${visibleItems.length} من أصل ${combinedItems.length} عنصر`
+                        : `Showing ${visibleItems.length} of ${combinedItems.length} items`}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="rounded-xl font-bold"
+                        onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}
+                      >
+                        {isAr ? `عرض المزيد (+${Math.min(PAGE_SIZE, combinedItems.length - visibleCount)})` : `Load More (+${Math.min(PAGE_SIZE, combinedItems.length - visibleCount)})`}
+                      </Button>
+                      {combinedItems.length - visibleCount > PAGE_SIZE && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="rounded-xl font-bold text-xs"
+                          onClick={() => setVisibleCount((c) => c + PAGE_SIZE * 4)}
+                        >
+                          {isAr ? `+${Math.min(PAGE_SIZE * 4, combinedItems.length - visibleCount)}` : `+${Math.min(PAGE_SIZE * 4, combinedItems.length - visibleCount)}`}
+                        </Button>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -681,13 +1045,114 @@ export default function ProjectStorage() {
         </div>
       </div>
 
+      {/* Sync & Organize Archive Dialog */}
+      <Dialog
+        open={isSyncDialogOpen}
+        onOpenChange={(open) => {
+          if (!syncArchiveMutation.isPending) setIsSyncDialogOpen(open);
+        }}
+      >
+        <DialogContent className="sm:max-w-[520px]">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <FolderTree className="w-5 h-5 text-primary" />
+              {isAr ? "مزامنة وتنظيم أرشيف المشروع" : "Sync & Organize Project Archive"}
+            </DialogTitle>
+            <DialogDescription>
+              {isAr
+                ? "توحيد جميع مرفقات المشروع داخل Project Storage مع تصنيف Metadata وهيكل المجلدات القياسي."
+                : "Unify all project attachments into Project Storage with structured metadata and standard folders."}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="py-3 space-y-4 text-xs">
+            <div className="rounded-xl bg-muted/40 border p-3.5 space-y-2 leading-relaxed">
+              <p className="font-bold text-foreground">
+                {isAr ? "ماذا ستفعل هذه العملية؟" : "What does this sync do?"}
+              </p>
+              <ul className="list-disc ps-5 space-y-1 text-muted-foreground">
+                <li>
+                  {isAr
+                    ? "أرشفة مرفقات الأقسام السابقة غير المسجلة في Project Storage (عقود ومخالصات ومستخلصات المقاولين، الفواتير، أوامر الدفع، الغرامات، الرخص، تسليم الوحدات، طلبات الفحص، ومرفقات وصور الاستشاري مع فصل الصور عن المستندات) داخل مجلداتها القياسية بدون أي تكرار."
+                    : "Archives unindexed attachments from all modules (subcontractor contracts, settlements, IPCs, invoices, payment orders, fines, permits, unit handovers, inspection requests, and consultant photos/documents) into standard folders with zero duplication."}
+                </li>
+                <li>
+                  {isAr
+                    ? "إضافة بيانات Metadata (اسم المورد/المقاول، رقم العقد أو الطلب أو عرض السعر، والرابط المباشر للسجل) لتظهر في البحث الذكي والفلاتر."
+                    : "Enriches files with metadata (contractor/supplier name, contract/RFQ/WIR number, and direct link to the source record) for instant filtering and search."}
+                </li>
+              </ul>
+            </div>
+
+            <div className="rounded-xl border border-primary/25 bg-primary/5 p-3.5">
+              <div className="flex items-start gap-3">
+                <Checkbox
+                  id="reorganize-existing-checkbox"
+                  checked={reorganizeExisting}
+                  disabled={syncArchiveMutation.isPending}
+                  onCheckedChange={(checked) => setReorganizeExisting(Boolean(checked))}
+                  className="mt-0.5"
+                />
+                <div className="space-y-1">
+                  <Label htmlFor="reorganize-existing-checkbox" className="text-xs font-bold cursor-pointer text-foreground">
+                    {isAr
+                      ? "نقل وتنظيم الملفات السابقة تلقائياً حسب الهيكل الموحّد"
+                      : "Automatically reorganize legacy files into the standard folder hierarchy"}
+                  </Label>
+                  <p className="text-[11px] text-muted-foreground leading-relaxed">
+                    {isAr
+                      ? "ينقل الملفات المرتبطة بالموردين، المواد، عروض الأسعار، أذون الاستلام، صور الملاحظات، والملفات السائبة خارج المجلدات (المخططات والملفات العامة إلى القسم 07) دون كسر أي رابط ودون المساس بالمجلدات اليدوية."
+                      : "Moves supplier, material, quotation, delivery note, snag list, and loose root-level files (drawings & general files to Section 07) without breaking any links or touching custom folders."}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {syncArchiveMutation.isPending && (
+              <div className="rounded-xl border border-blue-500/30 bg-blue-500/10 p-3 flex items-center gap-2.5 text-blue-700 dark:text-blue-300 font-medium">
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <span>
+                  {isAr
+                    ? "جاري مزامنة وأرشفة ملفات المشروع دفعة واحدة، يرجى الانتظار ثوانٍ قليلة..."
+                    : "Syncing and archiving project files in batch, please wait a few seconds..."}
+                </span>
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setIsSyncDialogOpen(false)} disabled={syncArchiveMutation.isPending}>
+              {isAr ? "إلغاء" : "Cancel"}
+            </Button>
+            <Button
+              onClick={() => syncArchiveMutation.mutate({ reorganizeExisting })}
+              disabled={syncArchiveMutation.isPending}
+              className="rounded-xl font-bold gap-2"
+            >
+              {syncArchiveMutation.isPending ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  {isAr ? "جاري المزامنة..." : "Syncing..."}
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="w-4 h-4" />
+                  {isAr ? "بدء المزامنة الآن" : "Start Sync Now"}
+                </>
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {/* New Folder Dialog */}
       <Dialog open={isFolderDialogOpen} onOpenChange={setIsFolderDialogOpen}>
         <DialogContent className="sm:max-w-[425px]">
           <DialogHeader>
-            <DialogTitle>Create New Folder</DialogTitle>
+            <DialogTitle>{isAr ? "إنشاء مجلد جديد" : "Create New Folder"}</DialogTitle>
             <DialogDescription>
-              Create a subfolder in <span className="font-bold text-primary">{currentFolder?.name || "Project Root"}</span>
+              {isAr ? "إنشاء مجلد فرعي داخل " : "Create a subfolder in "}
+              <span className="font-bold text-primary">
+                {currentFolder ? formatBilingualFolderName(currentFolder.name, lang) : (isAr ? "الصفحة الرئيسية" : "Project Root")}
+              </span>
             </DialogDescription>
           </DialogHeader>
           <div className="py-4">
@@ -917,7 +1382,10 @@ export default function ProjectStorage() {
           <DialogHeader>
             <DialogTitle>Upload Documents</DialogTitle>
             <DialogDescription>
-              Select files to upload into <span className="font-bold text-primary">{currentFolder?.name || "Project Root"}</span>
+              {isAr ? "اختر الملفات للرفع داخل " : "Select files to upload into "}
+              <span className="font-bold text-primary">
+                {currentFolder ? formatBilingualFolderName(currentFolder.name, lang) : (isAr ? "الصفحة الرئيسية" : "Project Root")}
+              </span>
             </DialogDescription>
           </DialogHeader>
           <div className="py-6 min-h-[300px]">

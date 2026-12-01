@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -13,11 +13,12 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { DollarSign, FileText, Calendar, Building2, Percent, CheckCircle2, Paperclip, X } from "lucide-react";
+import { DollarSign, FileText, Calendar, Building2, Percent, CheckCircle2, Paperclip, X, Upload, Loader2 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
 import { useSystemVatRate } from "@/components/payments/payments-common";
 import { ProjectStorageModal } from "@/components/ProjectStorageModal";
+import { DOCUMENT_TYPE_INFO, formatBilingualFolderName } from "@shared/document-metadata";
 import type { Supplier, Document } from "@shared/schema";
 
 interface QuotationItemInput {
@@ -75,6 +76,84 @@ export function QuotationFormDialog({
   const [notes, setNotes] = useState("");
   const [attachedDoc, setAttachedDoc] = useState<Document | null>(null);
   const [storageOpen, setStorageOpen] = useState(false);
+  const [uploadingDoc, setUploadingDoc] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleDirectUpload = async (file: File) => {
+    setUploadingDoc(true);
+    try {
+      const folderRes = await apiRequest("GET", `/api/projects/${projectId}/storage-folder/quotation`);
+      const folder = await folderRes.json();
+
+      const urlRes = await apiRequest("POST", "/api/uploads/request-url", {
+        name: file.name,
+        size: file.size,
+        contentType: file.type || "application/octet-stream",
+        folder: folder?.id || undefined,
+        projectId,
+      });
+      const { uploadURL, objectPath } = await urlRes.json();
+
+      const put = await fetch(uploadURL, {
+        method: "PUT",
+        headers: { "Content-Type": file.type || "application/octet-stream" },
+        body: file,
+      });
+      if (!put.ok) {
+        throw new Error(isAr ? "فشل رفع الملف إلى التخزين السحابي" : "Failed to upload file");
+      }
+
+      const sizeLabel =
+        file.size >= 1024 * 1024
+          ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
+          : `${Math.max(1, Math.round(file.size / 1024))} KB`;
+
+      const info = DOCUMENT_TYPE_INFO.quotation;
+      const docRes = await apiRequest("POST", "/api/documents", {
+        projectId,
+        folderId: folder?.id || undefined,
+        name: file.name,
+        fileName: file.name,
+        type: (file.name.split(".").pop() || "FILE").toUpperCase(),
+        category: info.category,
+        size: sizeLabel,
+        fileData: objectPath,
+        fileUrl: objectPath,
+        tags: [info.labelAr],
+        metadata: {
+          origin: {
+            module: info.module,
+            docType: "quotation",
+            folderPath: info.folderPath,
+            autoManaged: false,
+          },
+          usages: [],
+        },
+      });
+      const doc = await docRes.json();
+      setAttachedDoc(doc);
+      queryClient.invalidateQueries({ queryKey: [`/api/projects/${projectId}/storage`] });
+      const displayFolderName = formatBilingualFolderName(
+        folder?.name || info.folderPath[info.folderPath.length - 1],
+        isAr ? "ar" : "en",
+      );
+      toast({
+        title: isAr ? "تم رفع عرض السعر" : "Quotation uploaded",
+        description: isAr
+          ? `تم حفظ الملف تلقائياً في مجلد «${displayFolderName}»`
+          : `Saved automatically to "${displayFolderName}"`,
+      });
+    } catch (e: any) {
+      toast({
+        title: isAr ? "فشل رفع الملف" : "Upload failed",
+        description: e?.message || (isAr ? "تعذر رفع مستند عرض السعر" : "Could not upload quotation document"),
+        variant: "destructive",
+      });
+    } finally {
+      setUploadingDoc(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
 
   const [quoteItems, setQuoteItems] = useState<QuotationItemInput[]>([]);
 
@@ -183,6 +262,7 @@ export function QuotationFormDialog({
       queryClient.invalidateQueries({ queryKey: ["/api/rfqs", selectedRfqId, "quotations"] });
       queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "quotations"] });
       queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "rfqs"] });
+      queryClient.invalidateQueries({ queryKey: [`/api/projects/${projectId}/storage`] });
       toast({
         title: t("quotation.toasts.save_success_title"),
         description: t("quotation.toasts.save_success_desc"),
@@ -339,15 +419,40 @@ export function QuotationFormDialog({
                 </Button>
               </div>
             ) : (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setStorageOpen(true)}
-                className="w-full h-11 rounded-xl border-dashed gap-2 text-xs font-bold"
-              >
-                <Paperclip className="w-4 h-4" />
-                {t("quotation.attach_from_storage")}
-              </Button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  className="hidden"
+                  accept=".pdf,.png,.jpg,.jpeg,.webp,.xls,.xlsx,.doc,.docx"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) void handleDirectUpload(file);
+                  }}
+                />
+                <Button
+                  type="button"
+                  variant="default"
+                  disabled={uploadingDoc}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="w-full h-11 rounded-xl gap-2 text-xs font-bold"
+                >
+                  {uploadingDoc ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+                  {uploadingDoc
+                    ? (isAr ? "جاري الرفع..." : "Uploading...")
+                    : (isAr ? "رفع مباشر من الجهاز" : "Upload from Device")}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={uploadingDoc}
+                  onClick={() => setStorageOpen(true)}
+                  className="w-full h-11 rounded-xl border-dashed gap-2 text-xs font-bold"
+                >
+                  <Paperclip className="w-4 h-4" />
+                  {t("quotation.attach_from_storage")}
+                </Button>
+              </div>
             )}
           </div>
 
