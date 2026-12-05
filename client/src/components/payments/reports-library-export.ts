@@ -21,12 +21,25 @@ export const poFlagAr = (p: any) =>
   p.over ? "تجاوز القيمة" : p.goodsNotInvoiced > 0.005 ? "بضاعة مستلمة بلا فاتورة" : p.noActivity ? "بلا حركة مالية" : p.status === "draft" ? "مسودة" : "";
 
 export async function exportSheetsToExcel(title: string, sheets: Sheet[]) {
-  const XLSX = await import("xlsx");
-  const wb = XLSX.utils.book_new();
+  const ExcelJS = (await import("exceljs")).default;
+  const wb = new ExcelJS.Workbook();
   for (const s of sheets) {
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(s.rows.length ? s.rows : [{ "—": "لا توجد بيانات" }]), s.name.slice(0, 31));
+    const dataRows = s.rows.length ? s.rows : [{ "—": "لا توجد بيانات" }];
+    const ws = wb.addWorksheet(s.name.slice(0, 31));
+    const keys = Object.keys(dataRows[0]);
+    ws.columns = keys.map((key) => ({ header: key, key, width: Math.max(key.length + 4, 14) }));
+    dataRows.forEach((r) => ws.addRow(r));
   }
-  XLSX.writeFile(wb, `${title}-${todayIso()}.xlsx`);
+  const buffer = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${title}-${todayIso()}.xlsx`;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 export function buildAgingSheet(rows: { type: string; party: string; buckets: number[] }[], buckets: readonly string[]): Sheet {
