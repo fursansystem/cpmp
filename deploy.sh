@@ -33,7 +33,7 @@ echo ">> Now at: $(git log -1 --oneline)"
 rm -rf node_modules
 
 echo ">> Installing dependencies..."
-npm install
+npm install --legacy-peer-deps
 
 # ينشئ جداول المدفوعات والأعمدة الجديدة إن لم تكن موجودة. آمن عند التكرار (IF NOT EXISTS).
 # إن فشل يتوقف النشر قبل البناء وإعادة التشغيل.

@@ -2,11 +2,16 @@ import { type PaymentsReport } from "@shared/payments";
 import { enumLabelBilingual } from "@/lib/enums";
 
 export async function exportPaymentsReportExcel(data: PaymentsReport, t: (key: string, opts?: any) => string) {
-  const XLSX = await import("xlsx");
-  const wb = XLSX.utils.book_new();
+  const ExcelJS = (await import("exceljs")).default;
+  const wb = new ExcelJS.Workbook();
   const m = data.monitoring;
-  const add = (name: string, rows: Record<string, unknown>[]) =>
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows.length ? rows : [{ "—": t("reports.excel_no_data") }]), name);
+  const add = (name: string, rows: Record<string, unknown>[]) => {
+    const dataRows = rows.length ? rows : [{ "—": t("reports.excel_no_data") }];
+    const ws = wb.addWorksheet(name.slice(0, 31));
+    const keys = Object.keys(dataRows[0]);
+    ws.columns = keys.map((key) => ({ header: key, key, width: Math.max(key.length + 4, 14) }));
+    dataRows.forEach((r) => ws.addRow(r));
+  };
 
   const PURPOSE_KEYS: Record<string, string> = { advance: "reports.purpose_advance", other: "reports.purpose_other", subcontractor: "reports.purpose_subcontractor" };
   const DECISION_KEYS: Record<string, string> = { order: "reports.decision_order", certificate: "reports.decision_certificate", waiver: "reports.decision_waiver", request: "reports.decision_request" };
@@ -104,5 +109,14 @@ export async function exportPaymentsReportExcel(data: PaymentsReport, t: (key: s
     [t("reports.th_amount")]: m.amount,
   })));
 
-  XLSX.writeFile(wb, `payments-report-${new Date().toISOString().split("T")[0]}.xlsx`);
+  const buffer = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `payments-report-${new Date().toISOString().split("T")[0]}.xlsx`;
+  a.click();
+  URL.revokeObjectURL(url);
 }
