@@ -1,7 +1,16 @@
 import { useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Download, Upload } from "lucide-react";
-import * as XLSX from "xlsx";
+import ExcelJS from "exceljs";
+
+function downloadBlob(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  a.click();
+  URL.revokeObjectURL(url);
+}
 import { toast } from "@/hooks/use-toast";
 
 interface ColumnMapping {
@@ -27,7 +36,7 @@ export function ExcelImportExport({
 }: ExcelImportExportProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const handleExport = () => {
+  const handleExport = async () => {
     if (data.length === 0) {
       toast({
         title: "No data to export",
@@ -37,23 +46,28 @@ export function ExcelImportExport({
       return;
     }
 
-    const exportData = data.map((item) => {
+    const workbook = new ExcelJS.Workbook();
+    const worksheet = workbook.addWorksheet(entityName);
+    worksheet.columns = columns.map((col) => ({
+      header: col.header,
+      key: col.key,
+      width: Math.max(col.header.length + 5, 15),
+    }));
+
+    data.forEach((item) => {
       const row: Record<string, unknown> = {};
       columns.forEach((col) => {
-        row[col.header] = item[col.key] ?? "";
+        row[col.key] = item[col.key] ?? "";
       });
-      return row;
+      worksheet.addRow(row);
     });
 
-    const worksheet = XLSX.utils.json_to_sheet(exportData);
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, entityName);
-
-    const colWidths = columns.map((col) => ({ wch: Math.max(col.header.length + 5, 15) }));
-    worksheet["!cols"] = colWidths;
-
+    const buffer = await workbook.xlsx.writeBuffer();
+    const blob = new Blob([buffer], {
+      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    });
     const fileName = `${entityName.toLowerCase().replace(/\s+/g, "_")}_${new Date().toISOString().split("T")[0]}.xlsx`;
-    XLSX.writeFile(workbook, fileName);
+    downloadBlob(blob, fileName);
 
     toast({
       title: "Export successful",
@@ -71,10 +85,44 @@ export function ExcelImportExport({
 
     try {
       const arrayBuffer = await file.arrayBuffer();
-      const workbook = XLSX.read(arrayBuffer);
-      const sheetName = workbook.SheetNames[0];
-      const worksheet = workbook.Sheets[sheetName];
-      const jsonData = XLSX.utils.sheet_to_json(worksheet) as Record<string, unknown>[];
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.load(arrayBuffer);
+      const worksheet = workbook.worksheets[0];
+      if (!worksheet) {
+        toast({
+          title: "Empty file",
+          description: "The Excel file contains no worksheets.",
+          variant: "destructive",
+        });
+        return;
+      }
+
+      const headers: string[] = [];
+      worksheet.getRow(1).eachCell({ includeEmpty: true }, (cell, colNumber) => {
+        headers[colNumber] = String(cell.value ?? "").trim();
+      });
+
+      const jsonData: Record<string, unknown>[] = [];
+      worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+        if (rowNumber === 1) return;
+        const rowObj: Record<string, unknown> = {};
+        let hasValue = false;
+        headers.forEach((header, colNumber) => {
+          if (!header) return;
+          const val = row.getCell(colNumber).value;
+          const unwrapped =
+            val && typeof val === "object" && "result" in val
+              ? (val as { result?: unknown }).result
+              : val && typeof val === "object" && "text" in val
+                ? (val as { text?: unknown }).text
+                : val;
+          if (unwrapped !== undefined && unwrapped !== null && unwrapped !== "") {
+            hasValue = true;
+          }
+          rowObj[header] = unwrapped ?? "";
+        });
+        if (hasValue) jsonData.push(rowObj);
+      });
 
       if (jsonData.length === 0) {
         toast({
@@ -161,22 +209,26 @@ export function ExcelImportExport({
     }
   };
 
-  const downloadTemplate = () => {
-    const templateData = [
-      columns.reduce((acc, col) => {
-        acc[col.header] = col.required ? "(required)" : "(optional)";
-        return acc;
-      }, {} as Record<string, string>),
-    ];
+  const downloadTemplate = async () => {
+    const workbook = new ExcelJS.Workbook();
+    const worksheet = workbook.addWorksheet("Template");
+    worksheet.columns = columns.map((col) => ({
+      header: col.header,
+      key: col.key,
+      width: Math.max(col.header.length + 5, 15),
+    }));
 
-    const worksheet = XLSX.utils.json_to_sheet(templateData);
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, "Template");
+    const templateRow = columns.reduce((acc, col) => {
+      acc[col.key] = col.required ? "(required)" : "(optional)";
+      return acc;
+    }, {} as Record<string, string>);
+    worksheet.addRow(templateRow);
 
-    const colWidths = columns.map((col) => ({ wch: Math.max(col.header.length + 5, 15) }));
-    worksheet["!cols"] = colWidths;
-
-    XLSX.writeFile(workbook, `${entityName.toLowerCase().replace(/\s+/g, "_")}_template.xlsx`);
+    const buffer = await workbook.xlsx.writeBuffer();
+    const blob = new Blob([buffer], {
+      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    });
+    downloadBlob(blob, `${entityName.toLowerCase().replace(/\s+/g, "_")}_template.xlsx`);
   };
 
   return (

@@ -29,7 +29,71 @@ import {
   Settings, Info, X, Check, Layers, ChevronDown, ChevronRight, Shield, Sliders,
   Download, Upload
 } from "lucide-react";
-import * as XLSX from "xlsx";
+import ExcelJS from "exceljs";
+
+async function exportJsonToExcel(
+  rows: Record<string, unknown>[],
+  sheetName: string,
+  fileName: string,
+) {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet(sheetName);
+  if (rows.length > 0) {
+    const keys = Object.keys(rows[0]);
+    ws.columns = keys.map((key) => ({
+      header: key,
+      key,
+      width: Math.max(key.length + 4, 14),
+    }));
+    rows.forEach((r) => ws.addRow(r));
+  }
+  const buffer = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function readExcelToJson(file: File): Promise<Record<string, unknown>[]> {
+  const arrayBuffer = await file.arrayBuffer();
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(arrayBuffer);
+  const ws = wb.worksheets[0];
+  if (!ws) return [];
+
+  const headers: string[] = [];
+  ws.getRow(1).eachCell({ includeEmpty: true }, (cell, colNumber) => {
+    headers[colNumber] = String(cell.value ?? "").trim();
+  });
+
+  const rows: Record<string, unknown>[] = [];
+  ws.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+    if (rowNumber === 1) return;
+    const obj: Record<string, unknown> = {};
+    let hasValue = false;
+    headers.forEach((header, colNumber) => {
+      if (!header) return;
+      const val = row.getCell(colNumber).value;
+      const unwrapped =
+        val && typeof val === "object" && "result" in val
+          ? (val as { result?: unknown }).result
+          : val && typeof val === "object" && "text" in val
+            ? (val as { text?: unknown }).text
+            : val;
+      if (unwrapped !== undefined && unwrapped !== null && unwrapped !== "") {
+        hasValue = true;
+      }
+      obj[header] = unwrapped ?? "";
+    });
+    if (hasValue) rows.push(obj);
+  });
+  return rows;
+}
 import { Checkbox } from "@/components/ui/checkbox";
 import type {
   Project, WorkLocation, ProjectFormSettings,
@@ -310,7 +374,7 @@ function WorkLocationTab({ projectId }: { projectId: string }) {
     setFormData(prev => ({ ...prev, [field]: value }));
   };
 
-  const handleExport = () => {
+  const handleExport = async () => {
     const dataToExport = locations.map(loc => ({
       'Unit ID': loc.unitCustomNumber || '',
       'Zone': loc.unitZone || '',
@@ -324,25 +388,16 @@ function WorkLocationTab({ projectId }: { projectId: string }) {
       'Part': loc.part || '',
     }));
 
-    const ws = XLSX.utils.json_to_sheet(dataToExport);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Work Locations");
-    XLSX.writeFile(wb, `Work_Locations_${projectId}.xlsx`);
+    await exportJsonToExcel(dataToExport, "Work Locations", `Work_Locations_${projectId}.xlsx`);
     toast({ title: "Export successful" });
   };
 
-  const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = (evt) => {
-      try {
-        const bstr = evt.target?.result;
-        const wb = XLSX.read(bstr, { type: 'binary' });
-        const wsname = wb.SheetNames[0];
-        const ws = wb.Sheets[wsname];
-        const data = XLSX.utils.sheet_to_json(ws) as any[];
+    try {
+      const data = await readExcelToJson(file);
 
         const locationsToImport: InsertWorkLocation[] = data.map(row => {
           // Helper to safely convert values to string or null
@@ -379,13 +434,11 @@ function WorkLocationTab({ projectId }: { projectId: string }) {
       } catch (err: any) {
         toast({ title: "Import failed", description: "Invalid file format", variant: "destructive" });
       }
-    };
-    reader.readAsBinaryString(file);
     // Reset input
     e.target.value = '';
   };
 
-  const handleDownloadTemplate = () => {
+  const handleDownloadTemplate = async () => {
     const templateData = [{
       'Unit ID': 'Example-01',
       'Zone': 'North',
@@ -399,10 +452,7 @@ function WorkLocationTab({ projectId }: { projectId: string }) {
       'Part': 'Main',
     }];
 
-    const ws = XLSX.utils.json_to_sheet(templateData);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Template");
-    XLSX.writeFile(wb, "Work_Locations_Template.xlsx");
+    await exportJsonToExcel(templateData, "Template", "Work_Locations_Template.xlsx");
     toast({ title: "Template downloaded" });
   };
 
@@ -855,7 +905,7 @@ function WorkLevelsTab({ projectId }: { projectId: string }) {
   };
 
   // Excel Export
-  const handleExport = () => {
+  const handleExport = async () => {
     const exportData = levels.map((level, index) => ({
       '#': index + 1,
       'Code': level.code,
@@ -863,26 +913,17 @@ function WorkLevelsTab({ projectId }: { projectId: string }) {
       'Arabic Title': level.nameArabic,
     }));
 
-    const ws = XLSX.utils.json_to_sheet(exportData);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Work Levels");
-    XLSX.writeFile(wb, `Work_Levels_${projectId}.xlsx`);
+    await exportJsonToExcel(exportData, "Work Levels", `Work_Levels_${projectId}.xlsx`);
     toast({ title: "Export successful" });
   };
 
   // Excel Import
-  const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = (evt) => {
-      try {
-        const bstr = evt.target?.result;
-        const wb = XLSX.read(bstr, { type: 'binary' });
-        const wsname = wb.SheetNames[0];
-        const ws = wb.Sheets[wsname];
-        const data = XLSX.utils.sheet_to_json(ws) as any[];
+    try {
+      const data = await readExcelToJson(file);
 
         const maxSortOrder = levels.reduce((max, l) => Math.max(max, l.sortOrder), 0);
 
@@ -907,23 +948,18 @@ function WorkLevelsTab({ projectId }: { projectId: string }) {
       } catch (err: any) {
         toast({ title: "Import failed", description: "Invalid file format", variant: "destructive" });
       }
-    };
-    reader.readAsBinaryString(file);
     e.target.value = '';
   };
 
   // Download Template
-  const handleDownloadTemplate = () => {
+  const handleDownloadTemplate = async () => {
     const templateData = [{
       'Code': '01',
       'English Title': 'Ground Floor',
       'Arabic Title': 'الدور الأرضي',
     }];
 
-    const ws = XLSX.utils.json_to_sheet(templateData);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Template");
-    XLSX.writeFile(wb, "Work_Levels_Template.xlsx");
+    await exportJsonToExcel(templateData, "Template", "Work_Levels_Template.xlsx");
     toast({ title: "Template downloaded" });
   };
 

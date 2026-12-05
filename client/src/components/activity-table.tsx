@@ -98,7 +98,6 @@ import { parseDbTimestamp } from "@/lib/date-utils";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/lib/auth";
 import type { Activity, Request as BaseRequest, WorkListActivity, Purpose } from "@shared/schema";
-import * as XLSX from "xlsx";
 import { LoadingIcon } from "@/components/ui/loading-icon";
 
 

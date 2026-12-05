@@ -1,6 +1,5 @@
 // Excel import/export and bilingual Printable IPC Statement for Subcontractor BOQ & Certificates
 import ExcelJS from "exceljs";
-import * as XLSX from "xlsx";
 
 function downloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -197,14 +196,29 @@ export async function parseContractBoqExcel(
   defaultBillingMode: BoqBillingMode,
 ): Promise<{ items: ContractBoqItemDto[]; warnings: string[] }> {
   const data = await file.arrayBuffer();
-  const wb = XLSX.read(data, { type: "array" });
-  const sheetName = wb.SheetNames[0];
-  if (!sheetName) return { items: [], warnings: ["No worksheet found in file"] };
-  const sheet = wb.Sheets[sheetName];
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(data);
+  const sheet = wb.worksheets[0];
+  if (!sheet) return { items: [], warnings: ["No worksheet found in file"] };
 
   // Read as 2D array of cells to support dynamic header row detection (template vs exported BOQ with titles)
-  const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: "" });
-  if (!matrix || matrix.length === 0) return { items: [], warnings: ["File is empty"] };
+  const matrix: unknown[][] = [];
+  sheet.eachRow({ includeEmpty: false }, (row) => {
+    const rowArr: unknown[] = [];
+    const colCount = Math.max(row.cellCount, sheet.columnCount);
+    for (let c = 1; c <= colCount; c++) {
+      const val = row.getCell(c).value;
+      if (val && typeof val === "object" && "result" in val) {
+        rowArr.push((val as { result?: unknown }).result ?? "");
+      } else if (val && typeof val === "object" && "text" in val) {
+        rowArr.push((val as { text?: unknown }).text ?? "");
+      } else {
+        rowArr.push(val ?? "");
+      }
+    }
+    matrix.push(rowArr);
+  });
+  if (matrix.length === 0) return { items: [], warnings: ["File is empty"] };
 
   const normalizeKey = (k: unknown) =>
     String(k ?? "")
