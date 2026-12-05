@@ -122,6 +122,12 @@
     "emergency": "شراء طارئ",
     "legacy": "سابق للنظام"
   },
+  "discrepancy_type": {
+    "shortage": "نقص توريد",
+    "damaged_rejected": "تالف / مرفوض عند الاستلام",
+    "overage": "زيادة عن الإيصال",
+    "wrong_item": "صنف غير مطابق"
+  },
   "manual_movement": {
     "adjustment_in": "تسوية جرد - زيادة",
     "adjustment_out": "تسوية جرد - نقص",

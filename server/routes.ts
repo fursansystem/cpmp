@@ -29,7 +29,7 @@ import {
   insertPurposeSchema, updatePurposeSchema,
   insertRequestTypeSchema, updateRequestTypeSchema,
   insertProjectFolderSchema, updateProjectFolderSchema, updateDocumentSchema,
-  insertDeliverySchema, updateDeliverySchema, insertDeliveryItemSchema, updateDeliveryItemSchema, insertRequestDeliverySchema,
+  insertDeliverySchema, updateDeliverySchema, cancelDeliverySchema, insertDeliveryItemSchema, updateDeliveryItemSchema, insertRequestDeliverySchema,
   insertRequestSupplierSchema, insertRequestMaterialSchema,
   insertMaterialSchema, updateMaterialSchema, insertSupplierSchema, updateSupplierSchema, insertMaterialSupplierSchema, updateMaterialSupplierSchema,
   insertSupplierAttachmentSchema, insertMaterialAttachmentSchema,
@@ -60,8 +60,8 @@ import { ZodError, z } from "zod";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { db } from "./db";
-import { inArray, eq, and, sql, or, isNotNull, isNull, desc, notInArray, gte, lte } from "drizzle-orm";
-import { requests, requestRevisions, requestWorkLocations, requestPurposes, workListActivities, workListChapters, workListDivisions, workLevels, requestWorkLevels, projectFolders, requestDeliveries, deliveries, deliveryItems, suppliers, requestSuppliers, supplierAttachments, materials, materialAttachments, quotations, documents, requestDocuments, requestAttachments, requestTypes, users, snagLists } from "@shared/schema";
+import { inArray, eq, ne, and, sql, or, isNotNull, isNull, desc, notInArray, gte, lte } from "drizzle-orm";
+import { requests, requestRevisions, requestWorkLocations, requestPurposes, workListActivities, workListChapters, workListDivisions, workLevels, requestWorkLevels, projectFolders, requestDeliveries, deliveries, deliveryItems, suppliers, requestSuppliers, supplierAttachments, materials, materialAttachments, quotations, documents, requestDocuments, requestAttachments, requestTypes, users, snagLists, paymentBillRequests, paymentOrders } from "@shared/schema";
 import {
   ensureDocumentsMetadataColumn,
   ensureFolderPath,
@@ -89,7 +89,7 @@ import { registerWebhookRoutes } from "./webhook-routes";
 import { webhookService } from "./webhook-service";
 import { translate, dirOf } from "@shared/i18n";
 import { registerErpRoutes } from "./erp-routes";
-import { registerAuditRoutes } from "./audit-routes";
+import { recordAuditEvent } from "./audit-service";
 import { applyApprovedWirRevision, countCertificatesByProject } from "./progress-matrix-service";
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -597,9 +597,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
     return res.status(500).json({ error: "Internal server error" });
   };
 
-  // Enterprise Audit Log & Forensic Ledger Routes
-  registerAuditRoutes(app);
-
   // Progress Matrix & Payment Certificates (مصفوفة الإنجاز والمستخلصات)
   registerProgressMatrixRoutes(app, { getCurrentUserWithOrg, handleError });
   const { markOrderPaidFromErp } = registerPaymentsRoutes(app, { getCurrentUserWithOrg, handleError });
@@ -665,6 +662,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.patch("/api/deliveries/:id", async (req, res) => {
     try {
+      const existing = await storage.getDelivery(req.params.id);
+      if (!existing) return res.status(404).json({ error: "التوريد غير موجود" });
+
+      const ctx = await getInventoryContext(req, existing.projectId);
+      if (!ctx) return res.status(401).json({ error: "Authentication required" });
+      if (!ctx.permissions.canEditDelivery) {
+        return res.status(403).json({
+          error: "تعديل التوريدات مخصص لمدير المنظمة أو مسؤول النظام فقط.",
+        });
+      }
+
+      const beforeItems = await storage.getDeliveryItems(existing.id);
       const items = req.body.items;
       const deliveryData = { ...req.body };
       delete deliveryData.items;
@@ -673,7 +682,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Items are optional in PATCH, if provided we update them
       const result =
         items && Array.isArray(items)
-          ? await storage.updateDeliveryWithItems(req.params.id, validatedDelivery, items)
+          ? await storage.updateDeliveryWithItems(req.params.id, validatedDelivery, items, ctx.currentUser.user.id)
           : await storage.updateDelivery(req.params.id, validatedDelivery);
       const updatedDelivery = (result as any)?.delivery ?? result;
       if (validatedDelivery.deliveryNoteId && updatedDelivery?.projectId) {
@@ -691,9 +700,133 @@ export async function registerRoutes(app: Express): Promise<Server> {
             sourceTable: "deliveries",
             sourceId: updatedDelivery.id || req.params.id,
           },
+          { actorUserId: ctx.currentUser.user.id },
         );
       }
+
+      const afterItems = (result as any)?.items ?? beforeItems;
+      void recordAuditEvent({
+        userId: ctx.currentUser.user.id,
+        projectId: existing.projectId,
+        module: "PROCUREMENT",
+        entityType: "DELIVERY",
+        entityId: existing.id,
+        entityDisplayRef: updatedDelivery.shipmentNumber || existing.shipmentNumber,
+        actionType: "UPDATE",
+        eventCategory: "OPERATIONAL",
+        eventCode: "WAREHOUSE.DELIVERY.UPDATED",
+        riskLevel: "HIGH",
+        description: `تعديل سجل التوريد ${updatedDelivery.shipmentNumber || existing.shipmentNumber} ومزامنة المخزون${existing.purchaseOrderId ? " وأمر الشراء" : ""}`,
+        beforeState: {
+          ...existing,
+          items: beforeItems.map((i) => ({
+            id: i.id,
+            materialId: i.materialId,
+            materialName: i.materialName,
+            arrivalQuantity: i.arrivalQuantity,
+            unit: i.unit,
+          })),
+        },
+        afterState: {
+          ...updatedDelivery,
+          items: afterItems.map((i: any) => ({
+            id: i.id,
+            materialId: i.materialId,
+            materialName: i.materialName,
+            arrivalQuantity: i.arrivalQuantity,
+            unit: i.unit,
+          })),
+        },
+        relatedRecords: existing.purchaseOrderId
+          ? [{ entityType: "PURCHASE_ORDER", entityId: existing.purchaseOrderId, role: "SOURCE_PURCHASE_ORDER" }]
+          : [],
+      });
+
+      if (existing.purchaseOrderId) {
+        webhookService.emit({
+          event: "purchase_order",
+          action: "updated",
+          projectId: existing.projectId,
+          recordId: existing.purchaseOrderId,
+          actorId: ctx.currentUser.user.id,
+        });
+      }
+
       res.json(result);
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  // Cancels a recorded delivery with a mandatory reason and posts reversing stock movements
+  // instead of hard-deleting rows. Restricted to organization / system admins.
+  app.post("/api/deliveries/:id/cancel", async (req, res) => {
+    try {
+      const existing = await storage.getDelivery(req.params.id);
+      if (!existing) return res.status(404).json({ error: "التوريد غير موجود" });
+
+      const ctx = await getInventoryContext(req, existing.projectId);
+      if (!ctx) return res.status(401).json({ error: "Authentication required" });
+      if (!ctx.permissions.canCancelDelivery) {
+        return res.status(403).json({
+          error: "إلغاء التوريدات مخصص لمدير المنظمة أو مسؤول النظام فقط.",
+        });
+      }
+
+      const { reason } = cancelDeliverySchema.parse(req.body);
+      const beforeItems = await storage.getDeliveryItems(existing.id);
+
+      const outcome = await storage.cancelDelivery(req.params.id, ctx.currentUser.user.id, reason);
+
+      void recordAuditEvent({
+        userId: ctx.currentUser.user.id,
+        projectId: existing.projectId,
+        module: "PROCUREMENT",
+        entityType: "DELIVERY",
+        entityId: existing.id,
+        entityDisplayRef: existing.shipmentNumber,
+        actionType: "VOID",
+        eventCategory: "OPERATIONAL",
+        eventCode: "WAREHOUSE.DELIVERY.CANCELLED",
+        riskLevel: "HIGH",
+        description: `إلغاء التوريد ${existing.shipmentNumber} وتسجيل حركة مخزنية عكسية — السبب: ${reason}`,
+        beforeState: {
+          ...existing,
+          items: beforeItems.map((i) => ({
+            id: i.id,
+            materialId: i.materialId,
+            materialName: i.materialName,
+            arrivalQuantity: i.arrivalQuantity,
+            unit: i.unit,
+          })),
+        },
+        afterState: {
+          ...outcome.delivery,
+          purchaseOrderStatus: outcome.purchaseOrderStatus,
+        },
+        relatedRecords: outcome.purchaseOrderId
+          ? [{ entityType: "PURCHASE_ORDER", entityId: outcome.purchaseOrderId, role: "SOURCE_PURCHASE_ORDER" }]
+          : [],
+      });
+
+      if (outcome.purchaseOrderId) {
+        webhookService.emit({
+          event: "purchase_order",
+          action: "updated",
+          projectId: existing.projectId,
+          recordId: outcome.purchaseOrderId,
+          actorId: ctx.currentUser.user.id,
+        });
+      }
+
+      const lowStockChanges = beforeItems
+        .filter((it) => it.materialId)
+        .map((it) => ({ materialId: it.materialId!, delta: -Number(it.arrivalQuantity ?? 0) }));
+      if (lowStockChanges.length > 0) {
+        void alertLowStock(existing.projectId, lowStockChanges, ctx.currentUser.user.id);
+      }
+
+      res.json(outcome);
     } catch (error) {
       handleError(res, error);
     }
@@ -727,7 +860,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         count: sql<number>`cast(count(${deliveries.id}) as integer)`
       })
       .from(deliveries)
-      .where(inArray(deliveries.projectId, projectIds))
+      .where(and(inArray(deliveries.projectId, projectIds), ne(deliveries.status, "cancelled")))
       .groupBy(deliveries.projectId);
 
     const supplierCounts = await db
@@ -3121,19 +3254,55 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const deliveryIds = deliveriesData.map(d => d.id);
       let requestLinks: any[] = [];
+      const activePaymentsMap = new Map<string, string[]>();
       if (deliveryIds.length > 0) {
-        requestLinks = await db.select({
-          deliveryId: requestDeliveries.deliveryId,
-          requestNumber: requests.requestNumber,
-          currentStatus: requests.currentStatus,
-          requestId: requests.id,
-          revisionId: requestRevisions.id,
-          approvalStatusCode: requestRevisions.approvalStatusCode,
-        })
-          .from(requestDeliveries)
-          .innerJoin(requestRevisions, eq(requestDeliveries.revisionId, requestRevisions.id))
-          .innerJoin(requests, eq(requestRevisions.requestId, requests.id))
-          .where(inArray(requestDeliveries.deliveryId, deliveryIds));
+        const [linksRows, activeBills, activeOrders] = await Promise.all([
+          db.select({
+            deliveryId: requestDeliveries.deliveryId,
+            requestNumber: requests.requestNumber,
+            currentStatus: requests.currentStatus,
+            requestId: requests.id,
+            revisionId: requestRevisions.id,
+            approvalStatusCode: requestRevisions.approvalStatusCode,
+          })
+            .from(requestDeliveries)
+            .innerJoin(requestRevisions, eq(requestDeliveries.revisionId, requestRevisions.id))
+            .innerJoin(requests, eq(requestRevisions.requestId, requests.id))
+            .where(inArray(requestDeliveries.deliveryId, deliveryIds)),
+          db.select({
+            sourceId: paymentBillRequests.sourceId,
+            ref: paymentBillRequests.requestNo,
+          })
+            .from(paymentBillRequests)
+            .where(
+              and(
+                eq(paymentBillRequests.sourceType, "delivery"),
+                inArray(paymentBillRequests.sourceId, deliveryIds),
+                ne(paymentBillRequests.status, "cancelled")
+              )
+            ),
+          db.select({
+            sourceId: paymentOrders.sourceId,
+            ref: paymentOrders.orderNo,
+          })
+            .from(paymentOrders)
+            .where(
+              and(
+                eq(paymentOrders.sourceType, "delivery"),
+                inArray(paymentOrders.sourceId, deliveryIds),
+                notInArray(paymentOrders.status, ["cancelled", "rejected"])
+              )
+            ),
+        ]);
+
+        requestLinks = linksRows;
+
+        for (const row of [...activeBills, ...activeOrders]) {
+          if (!row.sourceId || !row.ref) continue;
+          const list = activePaymentsMap.get(row.sourceId) ?? [];
+          list.push(row.ref);
+          activePaymentsMap.set(row.sourceId, list);
+        }
 
         // Fetch purposes for these linked requests to check permissions
         const revisionIds = Array.from(new Set(requestLinks.map(l => l.revisionId).filter(Boolean)));
@@ -3198,14 +3367,25 @@ export async function registerRoutes(app: Express): Promise<Server> {
           return url ?? null;
         };
 
-        let mappedD = d;
+        let mappedD: any = d;
         if (d.attachment) {
           mappedD = {
-            ...d,
+            ...mappedD,
             attachment: {
               ...d.attachment,
               fileData: mapUrl(d.attachment.fileData) as string,
               fileUrl: mapUrl(d.attachment.fileUrl)
+            }
+          };
+        }
+        if ((d as any).evidenceAttachment) {
+          const ev = (d as any).evidenceAttachment;
+          mappedD = {
+            ...mappedD,
+            evidenceAttachment: {
+              ...ev,
+              fileData: mapUrl(ev.fileData) as string,
+              fileUrl: mapUrl(ev.fileUrl)
             }
           };
         }
@@ -3249,9 +3429,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
           revCount: revCountsMap.get(l.requestId)
         }));
 
+        const linkedPayments = activePaymentsMap.get(d.id) ?? [];
         return {
           ...mappedD,
           linkedRequests: deduplicatedLinks,
+          linkedPayments,
+          hasActivePayments: linkedPayments.length > 0,
           revisionCount: links.length,
           isInspected,
           isRejected,
@@ -3281,43 +3464,31 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.patch("/api/deliveries/:id", async (req, res) => {
-    try {
-      const validatedData = updateDeliverySchema.parse(req.body);
-      const delivery = await storage.updateDelivery(req.params.id, validatedData);
-      res.json(delivery);
-    } catch (error) {
-      handleError(res, error);
-    }
-  });
-
+  // Hard deletion and raw item-level edits are disabled: deliveries must be updated
+  // through PATCH /api/deliveries/:id or reversed through POST /api/deliveries/:id/cancel
+  // so the stock ledger and purchase orders stay in sync with a full audit trail.
   app.delete("/api/deliveries/:id", async (req, res) => {
-    try {
-      await storage.deleteDelivery(req.params.id);
-      res.status(204).send();
-    } catch (error) {
-      handleError(res, error);
-    }
+    const currentUser = await getCurrentUserWithOrg(req);
+    if (!currentUser) return res.status(401).json({ error: "Authentication required" });
+    return res.status(405).json({
+      error: "لا يمكن حذف سجل التوريد نهائيًا؛ استخدم إلغاء التوريد لتوثيق الحركة العكسية والسبب.",
+    });
   });
 
-  // Delivery Items API
   app.patch("/api/delivery-items/:id", async (req, res) => {
-    try {
-      const validatedData = updateDeliveryItemSchema.parse(req.body);
-      const item = await storage.updateDeliveryItem(req.params.id, validatedData);
-      res.json(item);
-    } catch (error) {
-      handleError(res, error);
-    }
+    const currentUser = await getCurrentUserWithOrg(req);
+    if (!currentUser) return res.status(401).json({ error: "Authentication required" });
+    return res.status(405).json({
+      error: "لا يمكن تعديل البند مباشرة؛ استخدم تحديث سجل التوريد الكامل للحفاظ على تزامن المخزون وأمر الشراء.",
+    });
   });
 
   app.delete("/api/delivery-items/:id", async (req, res) => {
-    try {
-      await storage.deleteDeliveryItem(req.params.id);
-      res.status(204).send();
-    } catch (error) {
-      handleError(res, error);
-    }
+    const currentUser = await getCurrentUserWithOrg(req);
+    if (!currentUser) return res.status(401).json({ error: "Authentication required" });
+    return res.status(405).json({
+      error: "لا يمكن حذف البند مباشرة؛ استخدم تحديث سجل التوريد الكامل أو إلغاء التوريد للحفاظ على تزامن المخزون وأمر الشراء.",
+    });
   });
 
   // ==========================================
@@ -6692,8 +6863,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
           : "consultant_doc";
         const baseRef =
           associatedRequest.requestNumber &&
-          associatedRequest.referenceCode &&
-          associatedRequest.requestNumber !== associatedRequest.referenceCode
+            associatedRequest.referenceCode &&
+            associatedRequest.requestNumber !== associatedRequest.referenceCode
             ? `${associatedRequest.requestNumber} (${associatedRequest.referenceCode})`
             : associatedRequest.requestNumber || associatedRequest.referenceCode || null;
         const cleanTitle = (title || "").trim();
@@ -9915,20 +10086,79 @@ export async function registerRoutes(app: Express): Promise<Server> {
           { actorUserId: ctx.currentUser.user.id, extraTags: [po.poNumber] },
         );
       }
+      if (validated.discrepancyEvidenceId) {
+        await attachUsageToDocument(
+          validated.discrepancyEvidenceId,
+          {
+            docType: "delivery_note",
+            entityType: "delivery",
+            entityId: receipt.id,
+            entityRef: receipt.shipmentNumber || po.poNumber,
+            partyType: po.supplierName ? "supplier" : null,
+            partyId: po.supplierId ?? null,
+            partyName: po.supplierName || null,
+            linkUrl: `/projects/${po.projectId}/deliveries`,
+            sourceTable: "deliveries",
+            sourceId: receipt.id,
+          },
+          { actorUserId: ctx.currentUser.user.id, extraTags: [po.poNumber, "discrepancy"] },
+        );
+      }
       res.status(201).json(receipt);
       // data is the order with its updated received quantities; the shipment itself rides along
       webhookService.emit({ event: "purchase_order", action: "received", projectId: po.projectId, recordId: po.id, actorId: ctx.currentUser.user.id, extra: { receipt } });
       const updatedPo = await storage.getPurchaseOrder(po.id);
       const receiver = req.user as User;
+      const receiverName = receiver.fullName || receiver.username;
       notificationService.notifyPoReceived({
         projectId: po.projectId,
         poNumber: po.poNumber,
         poId: po.id,
-        receivedByName: receiver.fullName || receiver.username,
+        receivedByName: receiverName,
         receivedByUserId: ctx.currentUser.user.id,
         isPartial: updatedPo?.status === "partially_received",
         createdByUserId: po.createdBy,
       });
+
+      if (receipt.hasDiscrepancy && Array.isArray(receipt.discrepancies) && receipt.discrepancies.length > 0) {
+        notificationService.notifyDeliveryDiscrepancy({
+          projectId: po.projectId,
+          shipmentNumber: receipt.shipmentNumber,
+          poNumber: po.poNumber,
+          receivedByName: receiverName,
+          receivedByUserId: ctx.currentUser.user.id,
+          createdByUserId: po.createdBy,
+          discrepancies: receipt.discrepancies,
+        });
+
+        const summaryText = receipt.discrepancies
+          .map((d: any) => `${d.materialName}: الإيصال ${d.dnQuantity} / الفعلي ${d.arrivalQuantity} ${d.unit} (${d.discrepancyNotes})`)
+          .join(" | ");
+        void recordAuditEvent({
+          userId: ctx.currentUser.user.id,
+          projectId: po.projectId,
+          module: "PROCUREMENT",
+          entityType: "DELIVERY",
+          entityId: receipt.id,
+          entityDisplayRef: receipt.shipmentNumber,
+          actionType: "CREATE",
+          eventCategory: "OPERATIONAL",
+          eventCode: "WAREHOUSE.DELIVERY.DISCREPANCY_RECORDED",
+          riskLevel: "HIGH",
+          description: `توثيق فرق استلام على الشحنة ${receipt.shipmentNumber} (${po.poNumber}): ${summaryText}`,
+          afterState: {
+            shipmentNumber: receipt.shipmentNumber,
+            purchaseOrderId: po.id,
+            poNumber: po.poNumber,
+            hasDiscrepancy: true,
+            discrepancyStatus: receipt.discrepancyStatus,
+            discrepancies: receipt.discrepancies,
+          },
+          relatedRecords: [
+            { entityType: "PURCHASE_ORDER", entityId: po.id, ref: po.poNumber, role: "SOURCE_PURCHASE_ORDER" },
+          ],
+        });
+      }
     } catch (error) {
       handleError(res, error);
     }

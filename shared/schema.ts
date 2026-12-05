@@ -629,6 +629,16 @@ export const deliveries = pgTable("deliveries", {
   receiptSource: text("receipt_source").notNull().default("legacy"), // مصدر الاستلام
   purchaseOrderId: varchar("purchase_order_id").references(() => purchaseOrders.id, { onDelete: "set null" }), // أمر الشراء
   sourceReason: text("source_reason"), // سبب الاستلام بلا أمر شراء
+  // 'active' | 'cancelled'. Cancelling never hard-deletes a delivery: a reversing
+  // stock movement is posted so the ledger keeps both the arrival and its reversal.
+  status: text("status").notNull().default("active"), // حالة التوريد
+  cancelledBy: varchar("cancelled_by").references(() => users.id, { onDelete: "set null" }), // ملغى بواسطة
+  cancelledAt: timestamp("cancelled_at"), // تاريخ الإلغاء
+  cancellationReason: text("cancellation_reason"), // سبب الإلغاء
+  // Discrepancy tracking: documents when physical received quantity differs from supplier's DN.
+  hasDiscrepancy: boolean("has_discrepancy").notNull().default(false), // وجود فرق استلام
+  discrepancyStatus: text("discrepancy_status").notNull().default("none"), // 'none' | 'open' | 'resolved'
+  discrepancyEvidenceId: varchar("discrepancy_evidence_id").references(() => documents.id, { onDelete: "set null" }), // مرفق إثبات الفرق
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
@@ -639,7 +649,11 @@ export const deliveryItems = pgTable("delivery_items", {
   materialName: text("material_name").notNull(), // اسم المادة
   materialId: varchar("material_id").references(() => materials.id, { onDelete: "set null" }), // المادة المرتبطة
   materialDescription: text("material_description"), // وصف المادة
-  arrivalQuantity: decimal("arrival_quantity", { precision: 12, scale: 2 }).notNull(), // الكمية الواصلة
+  arrivalQuantity: decimal("arrival_quantity", { precision: 12, scale: 2 }).notNull(), // الكمية الواصلة فعليًا
+  // Quantity stated on supplier's paper delivery note (when null, assumed equal to arrivalQuantity).
+  dnQuantity: decimal("dn_quantity", { precision: 12, scale: 2 }), // الكمية حسب إيصال المورد
+  discrepancyType: text("discrepancy_type"), // نوع الفرق: shortage | damaged_rejected | overage | wrong_item
+  discrepancyNotes: text("discrepancy_notes"), // سبب / تفاصيل الفرق
   unit: text("unit").notNull(), // الوحدة
   // Set when the receipt came from a purchase order; drives poItems.receivedQuantity.
   poItemId: varchar("po_item_id").references(() => poItems.id, { onDelete: "set null" }), // بند أمر الشراء
@@ -736,7 +750,7 @@ export const inventoryApproverPositions = pgTable("inventory_approver_positions"
 // Stock movement direction is derived from movementType, never stored as a sign on quantity.
 // Both client and server must classify through these two lists.
 export const STOCK_IN_TYPES = ["in", "return_from_site", "adjustment_in", "opening_balance", "transfer_in"] as const;
-export const STOCK_OUT_TYPES = ["out", "return_to_supplier", "adjustment_out", "waste", "transfer_out"] as const;
+export const STOCK_OUT_TYPES = ["out", "return_to_supplier", "adjustment_out", "waste", "transfer_out", "receipt_reversal"] as const;
 export const STOCK_MOVEMENT_TYPES = [...STOCK_IN_TYPES, ...STOCK_OUT_TYPES] as const;
 export const STOCK_SOURCE_TYPES = ["delivery", "issue", "adjustment", "opening_balance", "transfer"] as const;
 
@@ -1893,6 +1907,21 @@ export const NON_PO_RECEIPT_SOURCES = [
 
 export const RECEIPT_SOURCE_LABELS: Record<ReceiptSource, string> = enumMap("receipt_source", RECEIPT_SOURCES);
 
+export const DELIVERY_STATUSES = ["active", "cancelled"] as const;
+export type DeliveryStatus = typeof DELIVERY_STATUSES[number];
+
+export const DISCREPANCY_TYPES = [
+  "shortage",
+  "damaged_rejected",
+  "overage",
+  "wrong_item",
+] as const;
+export type DiscrepancyType = typeof DISCREPANCY_TYPES[number];
+export const DISCREPANCY_TYPE_LABELS: Record<DiscrepancyType, string> = enumMap("discrepancy_type", DISCREPANCY_TYPES);
+
+export const DISCREPANCY_STATUSES = ["none", "open", "resolved"] as const;
+export type DiscrepancyStatus = typeof DISCREPANCY_STATUSES[number];
+
 export const insertDeliverySchema = createInsertSchema(deliveries, {
   projectId: z.string().min(1, "Project ID is required"),
   shipmentNumber: z.string().optional(),
@@ -1901,9 +1930,17 @@ export const insertDeliverySchema = createInsertSchema(deliveries, {
   supplierId: z.string().optional().nullable(),
   arrivalDate: z.string().min(1, "Arrival date is required"),
   deliveryNoteId: z.string().optional().nullable().transform(v => v === "" ? null : v),
+  discrepancyEvidenceId: z.string().optional().nullable().transform(v => v === "" ? null : v),
   receiptSource: z.enum(RECEIPT_SOURCES).optional(),
   purchaseOrderId: z.string().optional().nullable().transform(v => v === "" ? null : v),
   sourceReason: z.string().optional().nullable(),
+}).omit({
+  status: true,
+  cancelledBy: true,
+  cancelledAt: true,
+  cancellationReason: true,
+  hasDiscrepancy: true,
+  discrepancyStatus: true,
 }).extend({
   id: z.string().optional(),
   createdAt: z.coerce.date().optional(),
@@ -1911,7 +1948,13 @@ export const insertDeliverySchema = createInsertSchema(deliveries, {
 
 export const updateDeliverySchema = insertDeliverySchema.partial().extend({
   deliveryNoteId: z.string().optional().nullable().transform(v => v === "" ? null : v),
+  discrepancyEvidenceId: z.string().optional().nullable().transform(v => v === "" ? null : v),
 });
+
+export const cancelDeliverySchema = z.object({
+  reason: z.string().trim().min(1, "سبب الإلغاء مطلوب").max(1000),
+});
+export type CancelDeliveryInput = z.infer<typeof cancelDeliverySchema>;
 
 // A receipt must say where it came from: a purchase order, or a written reason.
 // Applied to the create payloads rather than to insertDeliverySchema itself, so that
@@ -1942,6 +1985,9 @@ export const insertDeliveryItemSchema = createInsertSchema(deliveryItems, {
   materialId: z.string().optional().nullable(),
   materialDescription: z.string().optional().nullable(),
   arrivalQuantity: z.string().regex(/^\d+(\.\d{1,2})?$/, "Must be a valid decimal number"),
+  dnQuantity: z.string().regex(/^\d+(\.\d{1,2})?$/, "Must be a valid decimal number").optional().nullable(),
+  discrepancyType: z.enum(DISCREPANCY_TYPES).optional().nullable(),
+  discrepancyNotes: z.string().max(1000).optional().nullable(),
   unit: z.string().min(1, "Unit is required"),
 }).extend({
   id: z.string().optional(),
@@ -2237,6 +2283,7 @@ export const createPoReceiptSchema = z.object({
   shipmentNumber: z.string().optional(),
   deliveryInvoiceNumber: z.string().optional().nullable(),
   deliveryNoteId: z.string().optional().nullable().transform((v) => (v === "" ? null : v)),
+  discrepancyEvidenceId: z.string().optional().nullable().transform((v) => (v === "" ? null : v)),
   lines: z
     .array(
       z.object({
@@ -2244,6 +2291,14 @@ export const createPoReceiptSchema = z.object({
         quantity: z
           .string()
           .regex(/^\d+(\.\d{1,2})?$/, "Invalid quantity"),
+        dnQuantity: z
+          .string()
+          .regex(/^\d+(\.\d{1,2})?$/, "Invalid DN quantity")
+          .optional()
+          .nullable()
+          .transform((v) => (v === "" ? null : v)),
+        discrepancyType: z.enum(DISCREPANCY_TYPES).optional().nullable(),
+        discrepancyNotes: z.string().max(1000).optional().nullable(),
         notes: z.string().optional().nullable(),
       })
     )

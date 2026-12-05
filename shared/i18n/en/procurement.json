@@ -70,10 +70,22 @@
       "ordered": "Ordered",
       "previously_received": "Previously Received",
       "remaining": "Remaining",
-      "arrived_now": "Arrived Now",
+      "dn_qty": "DN Qty",
+      "arrived_now": "Actual Received",
+      "variance": "Variance",
       "exceeds_remaining": "Exceeds remaining"
     },
     "over_receipt_warning": "Some quantities exceed the purchase order. Receipt will be recorded as-is to match real stock, and overage will show on order items.",
+    "discrepancy": {
+      "banner": "Supplier DN quantity differs from actual received on {{count}} item(s). Only actual received enters stock & PO progress; the discrepancy will be documented and procurement/accounting will be alerted.",
+      "type_label": "Discrepancy Type",
+      "notes_label": "Reason / Details",
+      "notes_placeholder": "e.g. 10 bags wet & rejected on arrival, signed on DN by driver...",
+      "evidence_label": "Attach Discrepancy Proof Photo / Document (Optional)",
+      "upload_evidence": "Upload discrepancy proof file",
+      "evidence_hint": "Photo of damaged goods or signed supplier DN noting the variance",
+      "missing_details": "Select a discrepancy type and write a reason for every item where actual received differs from DN quantity."
+    },
     "submitting": "Recording...",
     "submit_action": "Record Receipt & Issue DN",
     "cancel": "Cancel",
@@ -89,8 +101,10 @@
     "toasts": {
       "upload_success_title": "Delivery note uploaded",
       "upload_success_desc": "Saved in folder \"{{folder}}\"",
+      "evidence_success_title": "Discrepancy evidence uploaded",
       "received_title": "Receipt recorded — {{shipmentNumber}}",
       "over_received_alert": "Warning: Quantities exceeded ordered — {{items}}",
+      "discrepancy_recorded": "Discrepancy documented on {{count}} item(s) and procurement/accounting alerted.",
       "stock_updated": "Stock balances and purchase order quantities updated."
     }
   },

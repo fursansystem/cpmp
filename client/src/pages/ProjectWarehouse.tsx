@@ -63,7 +63,7 @@ const ISSUE_STATUS_CLS: Record<string, string> = {
 };
 
 function movementLabel(type: string, t: (k: string) => string): string {
-  if (["in", "out", "transfer_in", "transfer_out"].includes(type)) {
+  if (["in", "out", "transfer_in", "transfer_out", "receipt_reversal"].includes(type)) {
     return t(`ledger.movements.${type}`);
   }
   return enumText("manual_movement", type);

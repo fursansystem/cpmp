@@ -122,6 +122,12 @@
     "emergency": "Emergency purchase",
     "legacy": "Predates the system"
   },
+  "discrepancy_type": {
+    "shortage": "Shortage",
+    "damaged_rejected": "Damaged / Rejected on arrival",
+    "overage": "Overage vs DN",
+    "wrong_item": "Wrong item"
+  },
   "manual_movement": {
     "adjustment_in": "Stocktake adjustment — increase",
     "adjustment_out": "Stocktake adjustment — decrease",
