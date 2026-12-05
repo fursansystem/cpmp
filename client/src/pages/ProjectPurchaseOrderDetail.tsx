@@ -42,6 +42,7 @@ import { RefLink } from "@/components/procurement/ref-link";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
 import { cn } from "@/lib/utils";
+import { enumText } from "@/lib/enums";
 
 const STATUS_STEPS = [
   { key: "draft", labelKey: "po_status.draft" as const },
@@ -621,18 +622,51 @@ export default function ProjectPurchaseOrderDetail() {
             </div>
           ) : (
             <div className="space-y-3">
-              {receipts.map((r) => (
-                <div key={r.id} className="rounded-xl border border-border/60 p-3 space-y-2">
+              {receipts.map((r) => {
+                const isCancelled = r.status === "cancelled";
+                const mismatchedLines = (r.items ?? []).filter(
+                  (li: any) => li.dnQuantity != null && Math.abs(Number(li.arrivalQuantity) - Number(li.dnQuantity)) > 0.0001
+                );
+                return (
+                <div
+                  key={r.id}
+                  className={cn(
+                    "rounded-xl border p-3 space-y-2",
+                    isCancelled
+                      ? "border-destructive/30 bg-destructive/5 opacity-80"
+                      : r.hasDiscrepancy
+                        ? "border-amber-500/40 bg-amber-50/30 dark:bg-amber-900/10"
+                        : "border-border/60"
+                  )}
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Badge className="rounded-full border-none bg-primary/10 text-primary text-[11px] font-black">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <Badge
+                        className={cn(
+                          "rounded-full border-none text-[11px] font-black",
+                          isCancelled
+                            ? "bg-muted text-muted-foreground line-through"
+                            : "bg-primary/10 text-primary"
+                        )}
+                      >
                         <RefLink href={`/projects/${projectId}/deliveries?q=${encodeURIComponent(r.shipmentNumber)}`}>
                           {r.shipmentNumber}
                         </RefLink>
                       </Badge>
+                      {isCancelled && (
+                        <Badge className="rounded-full border-none bg-destructive/15 text-destructive text-[10px] font-bold">
+                          ملغي
+                        </Badge>
+                      )}
+                      {!isCancelled && r.hasDiscrepancy && (
+                        <Badge className="rounded-full border-none bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 text-[10px] font-bold gap-1">
+                          <AlertTriangle className="w-3 h-3" />
+                          فرق استلام
+                        </Badge>
+                      )}
                       <span className="text-xs text-muted-foreground">{r.arrivalDate}</span>
                     </div>
-                    <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
+                    <div className="flex items-center gap-3 text-[11px] text-muted-foreground flex-wrap">
                       {r.warehouseName && (
                         <span className="flex items-center gap-1">
                           <Warehouse className="w-3 h-3" />
@@ -656,20 +690,71 @@ export default function ProjectPurchaseOrderDetail() {
                           {t("detail.no_delivery_note")}
                         </span>
                       )}
+                      {r.evidenceDocument && (
+                        <a
+                          href={r.evidenceDocument.fileUrl || "#"}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-center gap-1 font-bold text-amber-700 dark:text-amber-400 hover:underline"
+                        >
+                          <Paperclip className="w-3 h-3" />
+                          إثبات الفرق
+                        </a>
+                      )}
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {(r.items ?? []).map((li: any) => (
+                    {(r.items ?? []).map((li: any) => {
+                      const actual = Number(li.arrivalQuantity ?? 0);
+                      const dn = li.dnQuantity != null ? Number(li.dnQuantity) : actual;
+                      const diff = Number((actual - dn).toFixed(2));
+                      const hasVar = Math.abs(diff) > 0.0001;
+                      return (
                       <span
                         key={li.id}
-                        className="text-[11px] bg-muted/50 rounded-lg px-2 py-1 font-medium"
+                        className={cn(
+                          "text-[11px] rounded-lg px-2 py-1 font-medium",
+                          isCancelled
+                            ? "bg-muted/50 line-through text-muted-foreground"
+                            : hasVar
+                              ? "bg-amber-100/70 dark:bg-amber-900/30 border border-amber-500/30"
+                              : "bg-muted/50"
+                        )}
                       >
-                        {li.materialName}: <span className="font-black">{num(li.arrivalQuantity)}</span> {li.unit}
+                        {li.materialName}: <span className="font-black">{num(actual)}</span> {li.unit}
+                        {hasVar && !isCancelled && (
+                          <span className="ms-1.5 text-[10px] font-bold text-destructive">
+                            (إيصال {num(dn)} · {diff > 0 ? `+${num(diff)}` : num(diff)})
+                          </span>
+                        )}
                       </span>
-                    ))}
+                      );
+                    })}
                   </div>
+                  {!isCancelled && mismatchedLines.length > 0 && (
+                    <div className="space-y-1 pt-1 border-t border-amber-500/20">
+                      {mismatchedLines.map((li: any) => (
+                        <p key={`var-${li.id}`} className="text-[11px] text-amber-900 dark:text-amber-200 flex items-center gap-1.5 flex-wrap">
+                          <span className="font-black">{li.materialName}:</span>
+                          {li.discrepancyType && (
+                            <span className="px-1.5 py-0.5 rounded bg-destructive/15 text-destructive font-bold text-[10px]">
+                              {enumText("discrepancy_type", li.discrepancyType)}
+                            </span>
+                          )}
+                          {li.discrepancyNotes && <span className="text-muted-foreground">{li.discrepancyNotes}</span>}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                  {isCancelled && (r.cancellationReason || r.cancelledByName) && (
+                    <p className="text-[11px] text-destructive font-medium pt-1 border-t border-destructive/20">
+                      {r.cancellationReason ? `سبب الإلغاء: ${r.cancellationReason}` : "تم إلغاء الشحنة وعكس حركتها المخزنية"}
+                      {r.cancelledByName ? ` · بواسطة: ${r.cancelledByName}` : ""}
+                    </p>
+                  )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </CardContent>

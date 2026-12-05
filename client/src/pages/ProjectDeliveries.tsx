@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import {
   Table,
@@ -60,7 +61,8 @@ import {
   CheckCircle2,
   XCircle,
   Lock,
-  Banknote
+  Banknote,
+  Ban
 } from "lucide-react";
 import { 
   Tooltip, 
@@ -96,14 +98,19 @@ import {
 type EnrichedDelivery = Delivery & {
   items: DeliveryItem[],
   attachment?: Document | null,
+  evidenceAttachment?: Document | null,
   linkedRequests?: { requestId: string, requestNumber: string, currentStatus: string, revCount?: number }[],
+  linkedPayments?: string[],
+  hasActivePayments?: boolean,
   isInspected?: boolean,
   isRejected?: boolean,
   isResubmit?: boolean,
   isFinalApproved?: boolean,
   revisionCount?: number,
   supplierName?: string | null,
-  supplierLogo?: string | null
+  supplierLogo?: string | null,
+  cancelledByName?: string | null,
+  purchaseOrderNumber?: string | null,
 };
 
 // `embedded` renders the list without its page shell (background, back button, title badge
@@ -127,7 +134,8 @@ export default function ProjectDeliveries({
   const [viewingDelivery, setViewingDelivery] = useState<EnrichedDelivery | null>(null);
   const [editingDelivery, setEditingDelivery] = useState<EnrichedDelivery | null>(null);
   const [previewAttachment, setPreviewAttachment] = useState<Document | null>(null);
-  const [deliveryToDelete, setDeliveryToDelete] = useState<string | null>(null);
+  const [deliveryToCancel, setDeliveryToCancel] = useState<EnrichedDelivery | null>(null);
+  const [cancelReason, setCancelReason] = useState("");
   // Payments: accounting asks for the invoice of this delivery; everyone else on the project asks for a transfer
   const paymentRoles = usePaymentRoles(projectId ?? "");
   const [paymentDelivery, setPaymentDelivery] = useState<any | null>(null);
@@ -142,43 +150,63 @@ export default function ProjectDeliveries({
     enabled: !!projectId,
   });
 
+  const { data: inventoryPermissions } = useQuery<{
+    canEditDelivery?: boolean;
+    canCancelDelivery?: boolean;
+  }>({
+    queryKey: ["/api/projects", projectId, "inventory-permissions"],
+    enabled: !!projectId,
+  });
+
   const canReceiveWf = !workflowPerms?.wh_receive?.hasConfig || workflowPerms.wh_receive.allowed;
   const receiverNames = workflowPerms?.wh_receive?.assignedMembers?.map((m) => m.name).join("، ");
+  const canEditDelivery = Boolean(inventoryPermissions?.canEditDelivery);
+  const canCancelDelivery = Boolean(inventoryPermissions?.canCancelDelivery);
 
-  const deleteMutation = useMutation({
-    mutationFn: async (id: string) => {
-      await apiRequest("DELETE", `/api/deliveries/${id}`);
+  const cancelMutation = useMutation({
+    mutationFn: async ({ id, reason }: { id: string; reason: string }) => {
+      const res = await apiRequest("POST", `/api/deliveries/${id}/cancel`, { reason });
+      return await res.json();
     },
-    onSuccess: () => {
+    onSuccess: (data: any) => {
       queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "deliveries"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "stock-balances"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "stock-movements"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "stock-insights"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "stock-activity"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "low-stock"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "purchase-orders"] });
+      if (data?.purchaseOrderId) {
+        queryClient.invalidateQueries({ queryKey: ["/api/purchase-orders", data.purchaseOrderId] });
+      }
       queryClient.invalidateQueries({ queryKey: ["/api/suppliers"] });
       queryClient.invalidateQueries({ queryKey: ["/api/materials"] });
       queryClient.invalidateQueries({ queryKey: ["/api/revisions"] });
       queryClient.invalidateQueries({ queryKey: ["/api/requests"] });
+      setDeliveryToCancel(null);
+      setCancelReason("");
       toast({
-        title: "Success",
-        description: "Delivery record deleted successfully",
+        title: "تم إلغاء التوريد",
+        description: "تم تسجيل حركة عكسية في دفتر المخزون وتحديث كميات أمر الشراء المرتبط.",
       });
     },
     onError: (error: Error) => {
-      // Try to parse JSON from the error message (e.g. "409: {"error": "...", "details": "..."}")
-      const match = error.message.match(/^\d+: (\{.*\})$/);
+      const match = error.message.match(/^\d+:\s*(\{.*\})$/);
       if (match) {
         try {
           const parsed = JSON.parse(match[1]);
           setDependencyError({
-            title: parsed.error || "Operation Blocked",
-            details: parsed.details || "This item cannot be deleted due to existing dependencies."
+            title: "تعذّر إلغاء التوريد",
+            details: parsed.details || parsed.error || "لا يمكن إلغاء هذا التوريد بسبب قيود المخزون أو الارتباطات الحالية."
           });
           return;
         } catch (e) {
-          // If parsing fails, fall back to standard toast
           console.error("Failed to parse error JSON:", e);
         }
       }
 
       toast({
-        title: "Error",
+        title: "تعذّر إلغاء التوريد",
         description: error.message,
         variant: "destructive",
       });
@@ -349,19 +377,70 @@ export default function ProjectDeliveries({
             </CardContent>
           </Card>
         ) : (
-          filteredDeliveries.map((delivery, i) => (
+          filteredDeliveries.map((delivery) => {
+            const isCancelled = delivery.status === "cancelled";
+            const hasLinkedMir = Boolean(delivery.linkedRequests && delivery.linkedRequests.length > 0);
+            const hasActivePayments = Boolean(delivery.hasActivePayments);
+            const editBlockedReason = isCancelled
+              ? "لا يمكن تعديل توريد ملغي"
+              : !canEditDelivery
+                ? "التعديل مخصص لمدير المنظمة أو مسؤول النظام فقط"
+                : delivery.isFinalApproved
+                  ? "لا يمكن التعديل بعد الاعتماد النهائي لطلب الفحص (MIR)"
+                  : hasActivePayments
+                    ? `لا يمكن التعديل لارتباطه بمستند مالي (${delivery.linkedPayments?.join(", ")})`
+                    : null;
+            const cancelBlockedReason = isCancelled
+              ? "هذا التوريد ملغي بالفعل"
+              : !canCancelDelivery
+                ? "الإلغاء مخصص لمدير المنظمة أو مسؤول النظام فقط"
+                : hasLinkedMir
+                  ? "لا يمكن الإلغاء لارتباطه بطلب فحص مواد (MIR)"
+                  : hasActivePayments
+                    ? `لا يمكن الإلغاء لارتباطه بمستند مالي (${delivery.linkedPayments?.join(", ")})`
+                    : null;
+
+            return (
             <Card 
               key={delivery.id} 
-              className="overflow-hidden border border-border/40 shadow-lg group hover:shadow-2xl hover:scale-[1.01] transition-all duration-500 flex flex-col min-h-[340px] bg-white dark:bg-card/50 rounded-[2rem]"
+              className={cn(
+                "overflow-hidden border shadow-lg group hover:shadow-2xl hover:scale-[1.01] transition-all duration-500 flex flex-col min-h-[340px] bg-white dark:bg-card/50 rounded-[2rem]",
+                isCancelled ? "border-destructive/40 border-dashed opacity-80" : "border-border/40"
+              )}
             >
               <CardHeader className="p-6 pb-4 flex-grow">
                 {/* Header: Shipment Number & Actions */}
-                <div className="flex items-center justify-between mb-6">
-                  <Badge variant="secondary" className="px-4 py-1.5 bg-primary/10 text-primary font-black border-none rounded-full text-xs tracking-widest uppercase shadow-sm">
-                    {delivery.shipmentNumber}
-                  </Badge>
+                <div className="flex items-center justify-between gap-2 mb-6">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <Badge
+                      variant="secondary"
+                      className={cn(
+                        "px-4 py-1.5 font-black border-none rounded-full text-xs tracking-widest uppercase shadow-sm",
+                        isCancelled
+                          ? "bg-muted text-muted-foreground line-through"
+                          : "bg-primary/10 text-primary"
+                      )}
+                    >
+                      {delivery.shipmentNumber}
+                    </Badge>
+                    {isCancelled && (
+                      <Badge className="px-2.5 py-1 bg-destructive/15 text-destructive font-black border-none rounded-full text-[10px]">
+                        ملغي
+                      </Badge>
+                    )}
+                    {!isCancelled && delivery.hasDiscrepancy && (
+                      <Badge className="px-2.5 py-1 bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 font-black border-none rounded-full text-[10px]">
+                        فرق استلام
+                      </Badge>
+                    )}
+                    {delivery.purchaseOrderNumber && (
+                      <Badge variant="outline" className="px-2 py-0.5 text-[10px] font-bold rounded-full border-primary/25 text-primary">
+                        {delivery.purchaseOrderNumber}
+                      </Badge>
+                    )}
+                  </div>
                   
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1 shrink-0">
                     {delivery.attachment && (
                       <Button
                         variant="ghost"
@@ -382,7 +461,7 @@ export default function ProjectDeliveries({
                           <MoreVertical className="w-4 h-4" />
                         </Button>
                       </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end" className="w-48 rounded-2xl shadow-2xl border-border/40">
+                      <DropdownMenuContent align="end" className="w-56 rounded-2xl shadow-2xl border-border/40">
                         <TooltipProvider>
                           <Tooltip>
                             <TooltipTrigger asChild>
@@ -392,10 +471,10 @@ export default function ProjectDeliveries({
                                     e.stopPropagation();
                                     handleEdit(delivery);
                                   }} 
-                                  disabled={delivery.isFinalApproved}
+                                  disabled={Boolean(editBlockedReason)}
                                   className="font-bold rounded-lg m-1 py-2 text-xs"
                                 >
-                                  {delivery.isFinalApproved ? (
+                                  {editBlockedReason ? (
                                     <Lock className="w-4 h-4 me-2.5 text-muted-foreground" />
                                   ) : (
                                     <Edit2 className="w-4 h-4 me-2.5 text-primary" />
@@ -404,9 +483,9 @@ export default function ProjectDeliveries({
                                 </DropdownMenuItem>
                               </div>
                             </TooltipTrigger>
-                            {delivery.isFinalApproved && (
-                              <TooltipContent side="left" className="bg-destructive text-destructive-foreground font-bold text-[10px] rounded-lg shadow-lg">
-                                Cannot edit: Final Approval Received
+                            {editBlockedReason && (
+                              <TooltipContent side="left" className="bg-destructive text-destructive-foreground font-bold text-[10px] rounded-lg shadow-lg max-w-[240px]">
+                                {editBlockedReason}
                               </TooltipContent>
                             )}
                           </Tooltip>
@@ -419,7 +498,7 @@ export default function ProjectDeliveries({
                               <Paperclip className="w-4 h-4 me-2.5 text-primary" /> Preview Document
                             </DropdownMenuItem>
                           )}
-                          {(paymentRoles.canBillRequest || paymentRoles.canTransferRequest) && (
+                          {!isCancelled && (paymentRoles.canBillRequest || paymentRoles.canTransferRequest) && (
                             <DropdownMenuItem
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -440,22 +519,23 @@ export default function ProjectDeliveries({
                                   className="text-destructive focus:text-destructive font-bold rounded-lg m-1 py-2 text-xs"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    setDeliveryToDelete(delivery.id);
+                                    setCancelReason("");
+                                    setDeliveryToCancel(delivery);
                                   }}
-                                  disabled={delivery.linkedRequests && delivery.linkedRequests.length > 0}
+                                  disabled={Boolean(cancelBlockedReason)}
                                 >
-                                  {delivery.linkedRequests && delivery.linkedRequests.length > 0 ? (
+                                  {cancelBlockedReason ? (
                                     <Lock className="w-4 h-4 me-2.5 text-muted-foreground" />
                                   ) : (
-                                    <Trash2 className="w-4 h-4 me-2.5" />
+                                    <Ban className="w-4 h-4 me-2.5" />
                                   )}
-                                  Remove Log
+                                  إلغاء التوريد
                                 </DropdownMenuItem>
                               </div>
                             </TooltipTrigger>
-                            {delivery.linkedRequests && delivery.linkedRequests.length > 0 && (
-                              <TooltipContent side="left" className="bg-destructive text-destructive-foreground font-bold text-[10px] rounded-lg shadow-lg">
-                                Cannot delete: Linked to MIR
+                            {cancelBlockedReason && (
+                              <TooltipContent side="left" className="bg-destructive text-destructive-foreground font-bold text-[10px] rounded-lg shadow-lg max-w-[240px]">
+                                {cancelBlockedReason}
                               </TooltipContent>
                             )}
                           </Tooltip>
@@ -464,6 +544,39 @@ export default function ProjectDeliveries({
                     </DropdownMenu>
                   </div>
                 </div>
+
+                {isCancelled && (
+                  <div className="mb-4 rounded-xl border border-destructive/30 bg-destructive/5 px-3 py-2 text-[11px] space-y-0.5">
+                    <p className="font-bold text-destructive">تم إلغاء التوريد وعكس المخزون</p>
+                    {delivery.cancellationReason && (
+                      <p className="text-muted-foreground line-clamp-2">السبب: {delivery.cancellationReason}</p>
+                    )}
+                    {delivery.cancelledByName && (
+                      <p className="text-[10px] text-muted-foreground/80">بواسطة: {delivery.cancelledByName}</p>
+                    )}
+                  </div>
+                )}
+
+                {!isCancelled && delivery.hasDiscrepancy && (() => {
+                  const mismatched = (delivery.items ?? []).filter(
+                    (it) => it.dnQuantity != null && Math.abs(Number(it.arrivalQuantity) - Number(it.dnQuantity)) > 0.0001
+                  );
+                  return (
+                    <div
+                      onClick={() => setViewingDelivery(delivery)}
+                      className="mb-4 rounded-xl border border-amber-500/40 bg-amber-50/70 dark:bg-amber-900/15 px-3 py-2 text-[11px] space-y-0.5 cursor-pointer hover:bg-amber-50 dark:hover:bg-amber-900/25 transition-colors"
+                    >
+                      <p className="font-bold text-amber-800 dark:text-amber-300">
+                        يوجد فرق عن إيصال المورد ({mismatched.length} بند)
+                      </p>
+                      {mismatched[0] && (
+                        <p className="text-muted-foreground line-clamp-1">
+                          {mismatched[0].materialName}: إيصال {Number(mismatched[0].dnQuantity)} / فعلي {Number(mismatched[0].arrivalQuantity)} {mismatched[0].unit}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Supplier Info with Logo */}
                 <div
@@ -595,7 +708,8 @@ export default function ProjectDeliveries({
                 </div>
               </div>
             </Card>
-          ))
+            );
+          })
         )}
       </div>
 
@@ -767,40 +881,65 @@ export default function ProjectDeliveries({
         </DialogContent>
       </Dialog>
 
-      {/* Deletion Confirmation Pop-up */}
-      <AlertDialog open={!!deliveryToDelete} onOpenChange={(open) => !open && setDeliveryToDelete(null)}>
+      {/* Cancellation Confirmation Pop-up (with mandatory reason & reversing stock movement) */}
+      <AlertDialog
+        open={!!deliveryToCancel}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDeliveryToCancel(null);
+            setCancelReason("");
+          }
+        }}
+      >
         <AlertDialogContent className="max-w-md rounded-2xl p-0 overflow-hidden border-none shadow-2xl bg-card">
-          <div className="bg-destructive/10 p-6 flex flex-col items-center text-center gap-4">
-            <div className="w-16 h-16 bg-destructive/15 rounded-full flex items-center justify-center text-destructive">
-              <Trash2 className="w-8 h-8" />
+          <div className="bg-destructive/10 p-6 flex flex-col items-center text-center gap-3">
+            <div className="w-14 h-14 bg-destructive/15 rounded-full flex items-center justify-center text-destructive">
+              <Ban className="w-7 h-7" />
             </div>
             <div>
-              <AlertDialogTitle className="text-xl font-black text-destructive uppercase tracking-tight">
-                Remove Delivery Log?
+              <AlertDialogTitle className="text-lg font-black text-destructive tracking-tight">
+                إلغاء التوريد {deliveryToCancel?.shipmentNumber}؟
               </AlertDialogTitle>
-              <p className="text-[10px] font-bold text-muted-foreground mt-1 uppercase tracking-widest opacity-60">System Registry Modification</p>
+              <p className="text-[11px] font-bold text-muted-foreground mt-1">
+                حركة عكسية موثّقة في دفتر المخزون
+              </p>
             </div>
           </div>
-          <div className="p-8 pt-6">
-            <AlertDialogDescription className="text-sm font-bold leading-relaxed text-center text-foreground mb-8">
-              Are you absolutely sure you want to delete this delivery record? This action will remove the record from the project's permanent logistics history.
+          <div className="p-6 space-y-4">
+            <AlertDialogDescription className="text-xs font-medium leading-relaxed text-foreground/90 text-start">
+              لن يُحذف السجل من تاريخ المشروع؛ سيُوسم كـ<strong>ملغي</strong> وتُسجَّل حركة مخزنية عكسية لخصم كمياته من المستودع، كما ستُعاد مزامنة الكميات المستلمة وحالة أمر الشراء المرتبط تلقائيًا.
             </AlertDialogDescription>
-            <div className="flex gap-3">
+
+            <div className="space-y-1.5 text-start">
+              <label className="text-xs font-bold block">
+                سبب الإلغاء <span className="text-destructive">*</span>
+              </label>
+              <Textarea
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                placeholder="مثال: إدخال خاطئ في الكميات / شحنة مكررة / رفض الاستلام..."
+                className="rounded-xl min-h-[84px] text-sm"
+              />
+            </div>
+
+            <div className="flex gap-3 pt-1">
               <AlertDialogCancel
-                className="flex-1 h-12 rounded-xl border-none bg-muted/50 font-black text-xs uppercase hover:bg-muted transition-all active:scale-95"
+                disabled={cancelMutation.isPending}
+                className="flex-1 h-11 rounded-xl border-none bg-muted/50 font-bold text-xs hover:bg-muted transition-all"
               >
-                Keep Log
+                تراجع
               </AlertDialogCancel>
               <AlertDialogAction
-                onClick={() => {
-                  if (deliveryToDelete) {
-                    deleteMutation.mutate(deliveryToDelete);
-                    setDeliveryToDelete(null);
+                disabled={!cancelReason.trim() || cancelMutation.isPending}
+                onClick={(e) => {
+                  e.preventDefault();
+                  if (deliveryToCancel && cancelReason.trim()) {
+                    cancelMutation.mutate({ id: deliveryToCancel.id, reason: cancelReason.trim() });
                   }
                 }}
-                className="flex-1 h-12 rounded-xl font-black text-xs uppercase bg-destructive hover:bg-destructive/90 text-destructive-foreground shadow-lg shadow-destructive/20 transition-all active:scale-95"
+                className="flex-1 h-11 rounded-xl font-bold text-xs bg-destructive hover:bg-destructive/90 text-destructive-foreground shadow-lg shadow-destructive/20 transition-all"
               >
-                Yes, Remove
+                {cancelMutation.isPending ? "جارٍ الإلغاء..." : "تأكيد الإلغاء"}
               </AlertDialogAction>
             </div>
           </div>

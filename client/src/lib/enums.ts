@@ -25,6 +25,7 @@ export type EnumGroup =
   | "permit_attention"
   | "payment_action"
   | "receipt_source"
+  | "discrepancy_type"
   | "manual_movement"
   | "handover_status"
   | "meter_transfer_status";

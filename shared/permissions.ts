@@ -439,6 +439,20 @@ export const InventoryPermissions = {
     return user.role === "developer_admin" || user.role === "org_admin";
   },
 
+  // Editing or cancelling a recorded delivery changes warehouse stock and PO received
+  // quantities, so both are restricted to organization / system administrators.
+  canEditDelivery(user: PermissionUser, project: PermissionProject, userOrgId?: string | null): boolean {
+    if (user.role === "super_admin") return true;
+    if (!this.canView(user, project, userOrgId)) return false;
+    return user.role === "developer_admin" || user.role === "org_admin";
+  },
+
+  canCancelDelivery(user: PermissionUser, project: PermissionProject, userOrgId?: string | null): boolean {
+    if (user.role === "super_admin") return true;
+    if (!this.canView(user, project, userOrgId)) return false;
+    return user.role === "developer_admin" || user.role === "org_admin";
+  },
+
   forProject(
     user: PermissionUser,
     project: PermissionProject,
@@ -456,6 +470,8 @@ export const InventoryPermissions = {
       canTransfer: this.canTransfer(user, project, userOrgId),
       canManageWarehouses: this.canManageWarehouses(user, project, userOrgId),
       canManageApprovers: this.canManageApprovers(user, project, userOrgId),
+      canEditDelivery: this.canEditDelivery(user, project, userOrgId),
+      canCancelDelivery: this.canCancelDelivery(user, project, userOrgId),
     };
   },
 };
