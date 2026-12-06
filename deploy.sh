@@ -27,7 +27,7 @@ echo ">> Clearing cache..."
 SKIP_NODE_INSTALL=1 bash clear-cache.sh
 
 echo ">> Pulling latest changes..."
-git pull
+git pull origin Phace-3-dev
 echo ">> Now at: $(git log -1 --oneline)"
 
 rm -rf node_modules
