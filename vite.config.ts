@@ -24,7 +24,6 @@ export default defineConfig({
         manualChunks(id) {
           const normalized = id.replace(/\\/g, "/");
           if (!normalized.includes("node_modules")) return;
-          if (normalized.includes("/xlsx/")) return "vendor-xlsx";
           if (normalized.includes("/exceljs/")) return "vendor-exceljs";
           if (normalized.includes("/jspdf/") || normalized.includes("/html2canvas/") || normalized.includes("/html2pdf")) return "vendor-pdf";
           if (normalized.includes("/recharts/") || normalized.includes("/d3-")) return "vendor-charts";
