@@ -29,71 +29,7 @@ import {
   Settings, Info, X, Check, Layers, ChevronDown, ChevronRight, Shield, Sliders,
   Download, Upload
 } from "lucide-react";
-import ExcelJS from "exceljs";
-
-async function exportJsonToExcel(
-  rows: Record<string, unknown>[],
-  sheetName: string,
-  fileName: string,
-) {
-  const wb = new ExcelJS.Workbook();
-  const ws = wb.addWorksheet(sheetName);
-  if (rows.length > 0) {
-    const keys = Object.keys(rows[0]);
-    ws.columns = keys.map((key) => ({
-      header: key,
-      key,
-      width: Math.max(key.length + 4, 14),
-    }));
-    rows.forEach((r) => ws.addRow(r));
-  }
-  const buffer = await wb.xlsx.writeBuffer();
-  const blob = new Blob([buffer], {
-    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName;
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
-async function readExcelToJson(file: File): Promise<Record<string, unknown>[]> {
-  const arrayBuffer = await file.arrayBuffer();
-  const wb = new ExcelJS.Workbook();
-  await wb.xlsx.load(arrayBuffer);
-  const ws = wb.worksheets[0];
-  if (!ws) return [];
-
-  const headers: string[] = [];
-  ws.getRow(1).eachCell({ includeEmpty: true }, (cell, colNumber) => {
-    headers[colNumber] = String(cell.value ?? "").trim();
-  });
-
-  const rows: Record<string, unknown>[] = [];
-  ws.eachRow({ includeEmpty: false }, (row, rowNumber) => {
-    if (rowNumber === 1) return;
-    const obj: Record<string, unknown> = {};
-    let hasValue = false;
-    headers.forEach((header, colNumber) => {
-      if (!header) return;
-      const val = row.getCell(colNumber).value;
-      const unwrapped =
-        val && typeof val === "object" && "result" in val
-          ? (val as { result?: unknown }).result
-          : val && typeof val === "object" && "text" in val
-            ? (val as { text?: unknown }).text
-            : val;
-      if (unwrapped !== undefined && unwrapped !== null && unwrapped !== "") {
-        hasValue = true;
-      }
-      obj[header] = unwrapped ?? "";
-    });
-    if (hasValue) rows.push(obj);
-  });
-  return rows;
-}
+import { exportSheetsToExcel, readExcelAsJson } from "@/lib/excel-utils";
 import { Checkbox } from "@/components/ui/checkbox";
 import type {
   Project, WorkLocation, ProjectFormSettings,
@@ -388,7 +324,9 @@ function WorkLocationTab({ projectId }: { projectId: string }) {
       'Part': loc.part || '',
     }));
 
-    await exportJsonToExcel(dataToExport, "Work Locations", `Work_Locations_${projectId}.xlsx`);
+    await exportSheetsToExcel(`Work_Locations_${projectId}.xlsx`, [
+      { name: "Work Locations", rows: dataToExport },
+    ]);
     toast({ title: "Export successful" });
   };
 
@@ -397,45 +335,37 @@ function WorkLocationTab({ projectId }: { projectId: string }) {
     if (!file) return;
 
     try {
-      const data = await readExcelToJson(file);
+      const data = await readExcelAsJson(file);
 
-        const locationsToImport: InsertWorkLocation[] = data.map(row => {
-          // Helper to safely convert values to string or null
-          const toStringOrNull = (val: any): string | null => {
-            if (val === undefined || val === null || val === '') return null;
-            return String(val).trim();
-          };
+      const locationsToImport: InsertWorkLocation[] = data.map(row => {
+        // Helper to safely convert values to string or null
+        const toStringOrNull = (val: any): string | null => {
+          if (val === undefined || val === null || val === '') return null;
+          return String(val).trim();
+        };
 
-          return {
-            projectId,
-            unitCustomNumber: toStringOrNull(row['Unit ID']),
-            unitZone: toStringOrNull(row['Zone']),
-            unitCluster: toStringOrNull(row['Cluster']),
-            unitBlock: toStringOrNull(row['Block']),
-            buildingNo: toStringOrNull(row['Building']),
-            flatNo: toStringOrNull(row['Flat']),
-            areaM2: toStringOrNull(row['Area (m²)']),
-            floor: toStringOrNull(row['Floor']),
-            villaType: toStringOrNull(row['Villa Type']),
-            part: toStringOrNull(row['Part']),
-          };
-        });
+        return {
+          projectId,
+          unitCustomNumber: toStringOrNull(row['Unit ID']),
+          unitZone: toStringOrNull(row['Zone']),
+          unitCluster: toStringOrNull(row['Cluster']),
+          unitBlock: toStringOrNull(row['Block']),
+          buildingNo: toStringOrNull(row['Building']),
+          flatNo: toStringOrNull(row['Flat']),
+          areaM2: toStringOrNull(row['Area (m²)']),
+          floor: toStringOrNull(row['Floor']),
+          villaType: toStringOrNull(row['Villa Type']),
+          part: toStringOrNull(row['Part']),
+        };
+      });
 
-        // Batch import logic would be better but let's do sequential for simplicity in fast mode
-        // Or just suggest autonomous mode if we need full robust implementation
-        // For now, we'll try to process them
-        Promise.all(locationsToImport.map(loc => createMutation.mutateAsync(loc as InsertWorkLocation)))
-          .then(() => {
-            toast({ title: "Import successful", description: `Imported ${locationsToImport.length} locations` });
-          })
-          .catch(err => {
-            toast({ title: "Import partial or failed", description: err.message, variant: "destructive" });
-          });
-      } catch (err: any) {
-        toast({ title: "Import failed", description: "Invalid file format", variant: "destructive" });
-      }
-    // Reset input
-    e.target.value = '';
+      await Promise.all(locationsToImport.map(loc => createMutation.mutateAsync(loc as InsertWorkLocation)));
+      toast({ title: "Import successful", description: `Imported ${locationsToImport.length} locations` });
+    } catch (err: any) {
+      toast({ title: "Import failed", description: err?.message || "Invalid file format", variant: "destructive" });
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const handleDownloadTemplate = async () => {
@@ -452,7 +382,9 @@ function WorkLocationTab({ projectId }: { projectId: string }) {
       'Part': 'Main',
     }];
 
-    await exportJsonToExcel(templateData, "Template", "Work_Locations_Template.xlsx");
+    await exportSheetsToExcel("Work_Locations_Template.xlsx", [
+      { name: "Template", rows: templateData },
+    ]);
     toast({ title: "Template downloaded" });
   };
 
@@ -913,7 +845,9 @@ function WorkLevelsTab({ projectId }: { projectId: string }) {
       'Arabic Title': level.nameArabic,
     }));
 
-    await exportJsonToExcel(exportData, "Work Levels", `Work_Levels_${projectId}.xlsx`);
+    await exportSheetsToExcel(`Work_Levels_${projectId}.xlsx`, [
+      { name: "Work Levels", rows: exportData },
+    ]);
     toast({ title: "Export successful" });
   };
 
@@ -923,32 +857,28 @@ function WorkLevelsTab({ projectId }: { projectId: string }) {
     if (!file) return;
 
     try {
-      const data = await readExcelToJson(file);
+      const data = await readExcelAsJson(file);
 
-        const maxSortOrder = levels.reduce((max, l) => Math.max(max, l.sortOrder), 0);
+      const maxSortOrder = levels.reduce((max, l) => Math.max(max, l.sortOrder), 0);
 
-        const levelsToImport: InsertWorkLevel[] = data.map((row, index) => ({
-          projectId,
-          code: row['Code'] ? String(row['Code']).trim() : '',
-          nameEnglish: row['English Title'] ? String(row['English Title']).trim() : '',
-          nameArabic: row['Arabic Title'] ? String(row['Arabic Title']).trim() : '',
-          sortOrder: maxSortOrder + index + 1,
-        }));
+      const levelsToImport: InsertWorkLevel[] = data.map((row, index) => ({
+        projectId,
+        code: row['Code'] ? String(row['Code']).trim() : '',
+        nameEnglish: row['English Title'] ? String(row['English Title']).trim() : '',
+        nameArabic: row['Arabic Title'] ? String(row['Arabic Title']).trim() : '',
+        sortOrder: maxSortOrder + index + 1,
+      }));
 
-        // Filter out rows with missing required fields
-        const validLevels = levelsToImport.filter(l => l.code && l.nameEnglish && l.nameArabic);
+      // Filter out rows with missing required fields
+      const validLevels = levelsToImport.filter(l => l.code && l.nameEnglish && l.nameArabic);
 
-        Promise.all(validLevels.map(level => createMutation.mutateAsync(level)))
-          .then(() => {
-            toast({ title: "Import successful", description: `Imported ${validLevels.length} work levels` });
-          })
-          .catch(err => {
-            toast({ title: "Import partial or failed", description: err.message, variant: "destructive" });
-          });
-      } catch (err: any) {
-        toast({ title: "Import failed", description: "Invalid file format", variant: "destructive" });
-      }
-    e.target.value = '';
+      await Promise.all(validLevels.map(level => createMutation.mutateAsync(level)));
+      toast({ title: "Import successful", description: `Imported ${validLevels.length} work levels` });
+    } catch (err: any) {
+      toast({ title: "Import failed", description: err?.message || "Invalid file format", variant: "destructive" });
+    } finally {
+      e.target.value = '';
+    }
   };
 
   // Download Template
@@ -959,7 +889,9 @@ function WorkLevelsTab({ projectId }: { projectId: string }) {
       'Arabic Title': 'الدور الأرضي',
     }];
 
-    await exportJsonToExcel(templateData, "Template", "Work_Levels_Template.xlsx");
+    await exportSheetsToExcel("Work_Levels_Template.xlsx", [
+      { name: "Template", rows: templateData },
+    ]);
     toast({ title: "Template downloaded" });
   };
 

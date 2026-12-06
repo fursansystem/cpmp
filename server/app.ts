@@ -14,7 +14,7 @@ import { registerRoutes } from "./routes";
 import { storage } from "./storage";
 import { sessionMiddleware } from "./session";
 import { auditContextMiddleware } from "./audit-service";
-import { automaticTier1AuditMiddleware } from "./audit-routes";
+import { automaticTier1AuditMiddleware, registerAuditRoutes } from "./audit-routes";
 
 export function log(message: string, source = "express") {
   const formattedTime = new Date().toLocaleTimeString("en-US", {
@@ -134,6 +134,7 @@ app.use((req, res, next) => {
 export default async function runApp(
   setup: (app: Express, server: Server) => Promise<void>,
 ) {
+  registerAuditRoutes(app);
   const server = await registerRoutes(app);
 
   app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {

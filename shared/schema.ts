@@ -1331,7 +1331,7 @@ export const insertDocumentSchema = createInsertSchema(documents).extend({
   id: z.string().optional(),
   uploadDate: z.string().optional(),
   tags: z.array(z.string()).optional(),
-  metadata: z.record(z.any()).optional(),
+  metadata: z.record(z.string(), z.any()).optional(),
 });
 export type InsertDocument = z.infer<typeof insertDocumentSchema>;
 export type Document = typeof documents.$inferSelect;
@@ -2555,7 +2555,7 @@ export const insertQuotationSchema = createInsertSchema(quotations, {
   // them, and the purchase order built from it has no evidence trail.
   // required_error covers a missing key; min(1) covers null/empty sent by a form.
   documentId: z
-    .string({ required_error: "مستند عرض المورد مطلوب", invalid_type_error: "مستند عرض المورد مطلوب" })
+    .string({ error: "مستند عرض المورد مطلوب" })
     .min(1, "مستند عرض المورد مطلوب"),
 }).extend({
   id: z.string().optional(),

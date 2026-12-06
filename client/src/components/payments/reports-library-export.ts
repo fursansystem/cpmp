@@ -1,4 +1,5 @@
 import { enumLabelBilingual } from "@/lib/enums";
+import { exportSheetsToExcel as writeExcelSheets } from "@/lib/excel-utils";
 
 export interface Sheet {
   name: string;
@@ -21,25 +22,13 @@ export const poFlagAr = (p: any) =>
   p.over ? "تجاوز القيمة" : p.goodsNotInvoiced > 0.005 ? "بضاعة مستلمة بلا فاتورة" : p.noActivity ? "بلا حركة مالية" : p.status === "draft" ? "مسودة" : "";
 
 export async function exportSheetsToExcel(title: string, sheets: Sheet[]) {
-  const ExcelJS = (await import("exceljs")).default;
-  const wb = new ExcelJS.Workbook();
-  for (const s of sheets) {
-    const dataRows = s.rows.length ? s.rows : [{ "—": "لا توجد بيانات" }];
-    const ws = wb.addWorksheet(s.name.slice(0, 31));
-    const keys = Object.keys(dataRows[0]);
-    ws.columns = keys.map((key) => ({ header: key, key, width: Math.max(key.length + 4, 14) }));
-    dataRows.forEach((r) => ws.addRow(r));
-  }
-  const buffer = await wb.xlsx.writeBuffer();
-  const blob = new Blob([buffer], {
-    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${title}-${todayIso()}.xlsx`;
-  a.click();
-  URL.revokeObjectURL(url);
+  await writeExcelSheets(
+    `${title}-${todayIso()}.xlsx`,
+    sheets.map((s) => ({
+      name: s.name.slice(0, 31),
+      rows: s.rows.length ? s.rows : [{ "—": "لا توجد بيانات" }],
+    })),
+  );
 }
 
 export function buildAgingSheet(rows: { type: string; party: string; buckets: number[] }[], buckets: readonly string[]): Sheet {

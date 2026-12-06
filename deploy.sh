@@ -27,13 +27,13 @@ echo ">> Clearing cache..."
 SKIP_NODE_INSTALL=1 bash clear-cache.sh
 
 echo ">> Pulling latest changes..."
-git pull origin Phace-3-dev
+git pull
 echo ">> Now at: $(git log -1 --oneline)"
 
 rm -rf node_modules
 
 echo ">> Installing dependencies..."
-npm install --legacy-peer-deps
+npm install
 
 # ينشئ جداول المدفوعات والأعمدة الجديدة إن لم تكن موجودة. آمن عند التكرار (IF NOT EXISTS).
 # إن فشل يتوقف النشر قبل البناء وإعادة التشغيل.

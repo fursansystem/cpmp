@@ -1,16 +1,7 @@
 import { useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Download, Upload } from "lucide-react";
-import ExcelJS from "exceljs";
-
-function downloadBlob(blob: Blob, fileName: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName;
-  a.click();
-  URL.revokeObjectURL(url);
-}
+import { exportSheetsToExcel, readExcelAsJson } from "@/lib/excel-utils";
 import { toast } from "@/hooks/use-toast";
 
 interface ColumnMapping {
@@ -46,28 +37,17 @@ export function ExcelImportExport({
       return;
     }
 
-    const workbook = new ExcelJS.Workbook();
-    const worksheet = workbook.addWorksheet(entityName);
-    worksheet.columns = columns.map((col) => ({
-      header: col.header,
-      key: col.key,
-      width: Math.max(col.header.length + 5, 15),
-    }));
-
-    data.forEach((item) => {
+    const exportData = data.map((item) => {
       const row: Record<string, unknown> = {};
       columns.forEach((col) => {
-        row[col.key] = item[col.key] ?? "";
+        row[col.header] = item[col.key] ?? "";
       });
-      worksheet.addRow(row);
+      return row;
     });
 
-    const buffer = await workbook.xlsx.writeBuffer();
-    const blob = new Blob([buffer], {
-      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    });
+    const colWidths = columns.map((col) => Math.max(col.header.length + 5, 15));
     const fileName = `${entityName.toLowerCase().replace(/\s+/g, "_")}_${new Date().toISOString().split("T")[0]}.xlsx`;
-    downloadBlob(blob, fileName);
+    await exportSheetsToExcel(fileName, [{ name: entityName, rows: exportData, colWidths }]);
 
     toast({
       title: "Export successful",
@@ -84,45 +64,7 @@ export function ExcelImportExport({
     if (!file) return;
 
     try {
-      const arrayBuffer = await file.arrayBuffer();
-      const workbook = new ExcelJS.Workbook();
-      await workbook.xlsx.load(arrayBuffer);
-      const worksheet = workbook.worksheets[0];
-      if (!worksheet) {
-        toast({
-          title: "Empty file",
-          description: "The Excel file contains no worksheets.",
-          variant: "destructive",
-        });
-        return;
-      }
-
-      const headers: string[] = [];
-      worksheet.getRow(1).eachCell({ includeEmpty: true }, (cell, colNumber) => {
-        headers[colNumber] = String(cell.value ?? "").trim();
-      });
-
-      const jsonData: Record<string, unknown>[] = [];
-      worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
-        if (rowNumber === 1) return;
-        const rowObj: Record<string, unknown> = {};
-        let hasValue = false;
-        headers.forEach((header, colNumber) => {
-          if (!header) return;
-          const val = row.getCell(colNumber).value;
-          const unwrapped =
-            val && typeof val === "object" && "result" in val
-              ? (val as { result?: unknown }).result
-              : val && typeof val === "object" && "text" in val
-                ? (val as { text?: unknown }).text
-                : val;
-          if (unwrapped !== undefined && unwrapped !== null && unwrapped !== "") {
-            hasValue = true;
-          }
-          rowObj[header] = unwrapped ?? "";
-        });
-        if (hasValue) jsonData.push(rowObj);
-      });
+      const jsonData = await readExcelAsJson(file);
 
       if (jsonData.length === 0) {
         toast({
@@ -210,25 +152,18 @@ export function ExcelImportExport({
   };
 
   const downloadTemplate = async () => {
-    const workbook = new ExcelJS.Workbook();
-    const worksheet = workbook.addWorksheet("Template");
-    worksheet.columns = columns.map((col) => ({
-      header: col.header,
-      key: col.key,
-      width: Math.max(col.header.length + 5, 15),
-    }));
+    const templateData = [
+      columns.reduce((acc, col) => {
+        acc[col.header] = col.required ? "(required)" : "(optional)";
+        return acc;
+      }, {} as Record<string, string>),
+    ];
 
-    const templateRow = columns.reduce((acc, col) => {
-      acc[col.key] = col.required ? "(required)" : "(optional)";
-      return acc;
-    }, {} as Record<string, string>);
-    worksheet.addRow(templateRow);
-
-    const buffer = await workbook.xlsx.writeBuffer();
-    const blob = new Blob([buffer], {
-      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    });
-    downloadBlob(blob, `${entityName.toLowerCase().replace(/\s+/g, "_")}_template.xlsx`);
+    const colWidths = columns.map((col) => Math.max(col.header.length + 5, 15));
+    await exportSheetsToExcel(
+      `${entityName.toLowerCase().replace(/\s+/g, "_")}_template.xlsx`,
+      [{ name: "Template", rows: templateData, colWidths }],
+    );
   };
 
   return (
