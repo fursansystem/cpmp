@@ -208,7 +208,7 @@ async function moveClearances() {
   }
 
   await db.transaction(async (tx) => {
-    const clearanceCols = await tx.execute(sql`SELECT 1 FROM information_schema.columns WHERE table_name = 'payment_orders' AND column_name = 'clearance_id'`);
+    const clearanceCols = await tx.execute(sql`SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'payment_orders' AND column_name = 'clearance_id'`);
     const linkCol = clearanceCols.rows.length > 0 ? sql.raw("o.clearance_id") : sql.raw("o.permit_transaction_id");
 
     const moved = await tx.execute(sql`
