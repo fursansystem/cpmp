@@ -208,6 +208,9 @@ async function moveClearances() {
   }
 
   await db.transaction(async (tx) => {
+    const clearanceCols = await tx.execute(sql`SELECT 1 FROM information_schema.columns WHERE table_name = 'payment_orders' AND column_name = 'clearance_id'`);
+    const linkCol = clearanceCols.rows.length > 0 ? sql.raw("o.clearance_id") : sql.raw("o.permit_transaction_id");
+
     const moved = await tx.execute(sql`
       WITH base AS (
         SELECT COALESCE(MAX(seq), 0) AS mx, project_id FROM permit_transactions GROUP BY project_id
@@ -227,7 +230,7 @@ async function moveClearances() {
         n.title, 'other', n.authority,
         CASE n.status WHEN 'pending' THEN 'not_started' WHEN 'obtained' THEN 'completed' ELSE n.status END,
         n.responsible_name, n.reference_no, n.due_date, n.issue_date, n.expiry_date, n.fee_amount, n.fee_paid,
-        CASE WHEN n.fee_paid THEN (SELECT MAX(o.paid_at) FROM payment_orders o WHERE o.clearance_id = n.id AND o.status = 'paid') END,
+        CASE WHEN n.fee_paid THEN (SELECT MAX(o.paid_at) FROM payment_orders o WHERE ${linkCol} = n.id AND o.status = 'paid') END,
         n.notes, n.created_by, n.created_at, n.updated_at
       FROM numbered n
       RETURNING id
@@ -240,7 +243,7 @@ async function moveClearances() {
       SELECT t.id, t.project_id, 1, 'سداد الرسوم', 'developer', true,
         CASE
           WHEN t.fee_paid THEN 'done'
-          WHEN EXISTS (SELECT 1 FROM payment_orders o WHERE o.clearance_id = t.id AND o.status NOT IN ('rejected', 'cancelled')) THEN 'in_progress'
+          WHEN EXISTS (SELECT 1 FROM payment_orders o WHERE ${linkCol} = t.id AND o.status NOT IN ('rejected', 'cancelled')) THEN 'in_progress'
           ELSE 'pending'
         END,
         t.fee_paid_at,
