@@ -161,7 +161,10 @@
     "paid": "Paid",
     "remaining": "Remaining",
     "alert": "Alert:",
-    "over_alert": "Total invoiced and paid on PO {{poNumber}} ({{projected}}) exceeds its value ({{value}}) by {{excess}}. You may proceed, but review the PO or its amendments."
+    "over_alert": "Total invoiced and paid on PO {{poNumber}} ({{projected}}) exceeds its value ({{value}}) by {{excess}}. You may proceed, but review the PO or its amendments.",
+    "discrepancy_alert_title": "Accounting Alert: Open Warehouse Receipt Discrepancy ({{count}} shipment(s))",
+    "discrepancy_alert_hint": "You may proceed after review, but verify that the invoice matches the actual received quantity or includes a supplier credit note before disbursement.",
+    "discrepancy_line": "{{material}}: DN {{dn}} / Actual {{actual}} {{unit}} (Diff {{diff}})"
   },
   "bill_requests": {
     "kind": "Invoice originals request",

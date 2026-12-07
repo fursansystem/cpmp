@@ -62,7 +62,9 @@ import {
   XCircle,
   Lock,
   Banknote,
-  Ban
+  Ban,
+  Printer,
+  AlertTriangle
 } from "lucide-react";
 import { 
   Tooltip, 
@@ -86,7 +88,10 @@ import {
 } from "@shared/schema";
 import { DeliveryFormDialog } from "@/components/delivery-form-dialog";
 import { DeliveryOverviewDialog } from "@/components/delivery-overview-dialog";
+import { ResolveDiscrepancyDialog } from "@/components/warehouse/resolve-discrepancy-dialog";
+import { DiscrepancyReportPrintDialog } from "@/components/warehouse/discrepancy-report-print-dialog";
 import { LoadingIcon } from "@/components/ui/loading-icon";
+import { enumText } from "@/lib/enums";
 
 
 import { 
@@ -99,6 +104,7 @@ type EnrichedDelivery = Delivery & {
   items: DeliveryItem[],
   attachment?: Document | null,
   evidenceAttachment?: Document | null,
+  resolutionAttachment?: Document | null,
   linkedRequests?: { requestId: string, requestNumber: string, currentStatus: string, revCount?: number }[],
   linkedPayments?: string[],
   hasActivePayments?: boolean,
@@ -110,6 +116,7 @@ type EnrichedDelivery = Delivery & {
   supplierName?: string | null,
   supplierLogo?: string | null,
   cancelledByName?: string | null,
+  discrepancyResolvedByName?: string | null,
   purchaseOrderNumber?: string | null,
 };
 
@@ -136,6 +143,9 @@ export default function ProjectDeliveries({
   const [previewAttachment, setPreviewAttachment] = useState<Document | null>(null);
   const [deliveryToCancel, setDeliveryToCancel] = useState<EnrichedDelivery | null>(null);
   const [cancelReason, setCancelReason] = useState("");
+  const [deliveryToResolve, setDeliveryToResolve] = useState<EnrichedDelivery | null>(null);
+  const [deliveryToPrintReport, setDeliveryToPrintReport] = useState<EnrichedDelivery | null>(null);
+  const [statusFilter, setStatusFilter] = useState<"all" | "open_discrepancies" | "resolved_discrepancies" | "cancelled">("all");
   // Payments: accounting asks for the invoice of this delivery; everyone else on the project asks for a transfer
   const paymentRoles = usePaymentRoles(projectId ?? "");
   const [paymentDelivery, setPaymentDelivery] = useState<any | null>(null);
@@ -153,6 +163,7 @@ export default function ProjectDeliveries({
   const { data: inventoryPermissions } = useQuery<{
     canEditDelivery?: boolean;
     canCancelDelivery?: boolean;
+    canResolveDiscrepancy?: boolean;
   }>({
     queryKey: ["/api/projects", projectId, "inventory-permissions"],
     enabled: !!projectId,
@@ -162,6 +173,7 @@ export default function ProjectDeliveries({
   const receiverNames = workflowPerms?.wh_receive?.assignedMembers?.map((m) => m.name).join("، ");
   const canEditDelivery = Boolean(inventoryPermissions?.canEditDelivery);
   const canCancelDelivery = Boolean(inventoryPermissions?.canCancelDelivery);
+  const canResolveDiscrepancy = Boolean(inventoryPermissions?.canResolveDiscrepancy);
 
   const cancelMutation = useMutation({
     mutationFn: async ({ id, reason }: { id: string; reason: string }) => {
@@ -231,16 +243,36 @@ export default function ProjectDeliveries({
     enabled: !!projectId,
   });
 
+  const filterCounts = useMemo(() => {
+    const openDiscrepancies = deliveries.filter(
+      (d) => d.status !== "cancelled" && d.hasDiscrepancy && d.discrepancyStatus === "open"
+    ).length;
+    const resolvedDiscrepancies = deliveries.filter(
+      (d) => d.status !== "cancelled" && d.hasDiscrepancy && d.discrepancyStatus === "resolved"
+    ).length;
+    const cancelled = deliveries.filter((d) => d.status === "cancelled").length;
+    return { all: deliveries.length, openDiscrepancies, resolvedDiscrepancies, cancelled };
+  }, [deliveries]);
+
   const filteredDeliveries = useMemo(() => {
-    if (!searchQuery) return deliveries;
+    let list = deliveries;
+    if (statusFilter === "open_discrepancies") {
+      list = list.filter((d) => d.status !== "cancelled" && d.hasDiscrepancy && d.discrepancyStatus === "open");
+    } else if (statusFilter === "resolved_discrepancies") {
+      list = list.filter((d) => d.status !== "cancelled" && d.hasDiscrepancy && d.discrepancyStatus === "resolved");
+    } else if (statusFilter === "cancelled") {
+      list = list.filter((d) => d.status === "cancelled");
+    }
+    if (!searchQuery) return list;
     const query = searchQuery.toLowerCase();
-    return deliveries.filter(d =>
+    return list.filter(d =>
       d.shipmentNumber.toLowerCase().includes(query) ||
       d.supplier.toLowerCase().includes(query) ||
+      (d.purchaseOrderNumber?.toLowerCase().includes(query) ?? false) ||
       (d.deliveryInvoiceNumber?.toLowerCase().includes(query) ?? false) ||
       d.items?.some(item => item.materialName.toLowerCase().includes(query))
     );
-  }, [deliveries, searchQuery]);
+  }, [deliveries, searchQuery, statusFilter]);
 
   const handleEdit = (delivery: EnrichedDelivery) => {
     setEditingDelivery(delivery);
@@ -346,22 +378,76 @@ export default function ProjectDeliveries({
       )}
 
       {/* Filter Section */}
-      <div className="bg-white/40 dark:bg-muted/10 backdrop-blur-md p-4 lg:p-6 rounded-[2rem] flex items-center justify-between gap-4 flex-wrap border border-white/20 shadow-xl mt-4">
-        <div className="flex flex-col gap-1">
-          <div className="flex items-center gap-2">
-            <div className="w-2 h-2 rounded-full bg-primary animate-pulse shadow-[0_0_8px_hsl(var(--primary)/0.4)]" />
-            <h2 className="text-sm lg:text-lg font-black uppercase tracking-tight">Delivery Registry</h2>
+      <div className="bg-white/40 dark:bg-muted/10 backdrop-blur-md p-4 lg:p-6 rounded-[2rem] space-y-4 border border-white/20 shadow-xl mt-4">
+        <div className="flex items-center justify-between gap-4 flex-wrap">
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center gap-2">
+              <div className="w-2 h-2 rounded-full bg-primary animate-pulse shadow-[0_0_8px_hsl(var(--primary)/0.4)]" />
+              <h2 className="text-sm lg:text-lg font-black uppercase tracking-tight">Delivery Registry</h2>
+            </div>
+            <p className="text-[10px] lg:text-xs font-bold text-muted-foreground uppercase tracking-widest opacity-60">Comprehensive log of incoming materials</p>
           </div>
-          <p className="text-[10px] lg:text-xs font-bold text-muted-foreground uppercase tracking-widest opacity-60">Comprehensive log of incoming materials</p>
+          <div className="relative w-full max-w-md group">
+            <Search className="absolute start-4 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground group-focus-within:text-primary transition-colors" />
+            <Input
+              placeholder="Search deliveries, materials, POs, or suppliers..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="ps-12 h-10 lg:h-12 bg-white dark:bg-background/50 border-none focus-visible:ring-2 focus-visible:ring-primary/50 rounded-full shadow-inner transition-all text-sm font-medium"
+            />
+          </div>
         </div>
-        <div className="relative w-full max-w-md group">
-          <Search className="absolute start-4 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground group-focus-within:text-primary transition-colors" />
-          <Input
-            placeholder="Search deliveries, materials, or suppliers..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="ps-12 h-10 lg:h-12 bg-white dark:bg-background/50 border-none focus-visible:ring-2 focus-visible:ring-primary/50 rounded-full shadow-inner transition-all text-sm font-medium"
-          />
+
+        {/* Quick Discrepancy & Status Filters */}
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-border/30">
+          <Button
+            type="button"
+            size="sm"
+            variant={statusFilter === "all" ? "default" : "outline"}
+            onClick={() => setStatusFilter("all")}
+            className="h-8 rounded-full text-xs font-bold gap-1.5"
+          >
+            الكل
+            <span className="opacity-75">({filterCounts.all})</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={statusFilter === "open_discrepancies" ? "default" : "outline"}
+            onClick={() => setStatusFilter("open_discrepancies")}
+            className={cn(
+              "h-8 rounded-full text-xs font-bold gap-1.5",
+              statusFilter !== "open_discrepancies" && filterCounts.openDiscrepancies > 0 && "border-amber-500/60 text-amber-800 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-900/20"
+            )}
+          >
+            <AlertTriangle className="w-3.5 h-3.5" />
+            فروقات مفتوحة
+            <span>({filterCounts.openDiscrepancies})</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={statusFilter === "resolved_discrepancies" ? "default" : "outline"}
+            onClick={() => setStatusFilter("resolved_discrepancies")}
+            className="h-8 rounded-full text-xs font-bold gap-1.5"
+          >
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+            فروقات مغلقة
+            <span>({filterCounts.resolvedDiscrepancies})</span>
+          </Button>
+          {filterCounts.cancelled > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              variant={statusFilter === "cancelled" ? "default" : "outline"}
+              onClick={() => setStatusFilter("cancelled")}
+              className="h-8 rounded-full text-xs font-bold gap-1.5"
+            >
+              <Ban className="w-3.5 h-3.5 text-destructive" />
+              ملغاة
+              <span>({filterCounts.cancelled})</span>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -429,9 +515,15 @@ export default function ProjectDeliveries({
                       </Badge>
                     )}
                     {!isCancelled && delivery.hasDiscrepancy && (
-                      <Badge className="px-2.5 py-1 bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 font-black border-none rounded-full text-[10px]">
-                        فرق استلام
-                      </Badge>
+                      delivery.discrepancyStatus === "resolved" ? (
+                        <Badge className="px-2.5 py-1 bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300 font-black border-none rounded-full text-[10px]">
+                          فرق مُعالج
+                        </Badge>
+                      ) : (
+                        <Badge className="px-2.5 py-1 bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 font-black border-none rounded-full text-[10px]">
+                          فرق استلام مفتوح
+                        </Badge>
+                      )
                     )}
                     {delivery.purchaseOrderNumber && (
                       <Badge variant="outline" className="px-2 py-0.5 text-[10px] font-bold rounded-full border-primary/25 text-primary">
@@ -498,6 +590,22 @@ export default function ProjectDeliveries({
                               <Paperclip className="w-4 h-4 me-2.5 text-primary" /> Preview Document
                             </DropdownMenuItem>
                           )}
+                          {delivery.hasDiscrepancy && (
+                            <DropdownMenuItem onClick={(e) => {
+                              e.stopPropagation();
+                              setDeliveryToPrintReport(delivery);
+                            }} className="font-bold rounded-lg m-1 py-2 text-xs">
+                              <Printer className="w-4 h-4 me-2.5 text-amber-600" /> طباعة محضر فرق الاستلام
+                            </DropdownMenuItem>
+                          )}
+                          {!isCancelled && delivery.hasDiscrepancy && delivery.discrepancyStatus === "open" && canResolveDiscrepancy && (
+                            <DropdownMenuItem onClick={(e) => {
+                              e.stopPropagation();
+                              setDeliveryToResolve(delivery);
+                            }} className="font-bold rounded-lg m-1 py-2 text-xs text-emerald-700 dark:text-emerald-400">
+                              <CheckCircle2 className="w-4 h-4 me-2.5" /> معالجة وإغلاق الفرق
+                            </DropdownMenuItem>
+                          )}
                           {!isCancelled && (paymentRoles.canBillRequest || paymentRoles.canTransferRequest) && (
                             <DropdownMenuItem
                               onClick={(e) => {
@@ -561,18 +669,46 @@ export default function ProjectDeliveries({
                   const mismatched = (delivery.items ?? []).filter(
                     (it) => it.dnQuantity != null && Math.abs(Number(it.arrivalQuantity) - Number(it.dnQuantity)) > 0.0001
                   );
+                  const isResolved = delivery.discrepancyStatus === "resolved";
                   return (
                     <div
                       onClick={() => setViewingDelivery(delivery)}
-                      className="mb-4 rounded-xl border border-amber-500/40 bg-amber-50/70 dark:bg-amber-900/15 px-3 py-2 text-[11px] space-y-0.5 cursor-pointer hover:bg-amber-50 dark:hover:bg-amber-900/25 transition-colors"
+                      className={cn(
+                        "mb-4 rounded-xl border px-3 py-2 text-[11px] space-y-1 cursor-pointer transition-colors",
+                        isResolved
+                          ? "border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-900/15 hover:bg-emerald-50 dark:hover:bg-emerald-900/25"
+                          : "border-amber-500/40 bg-amber-50/70 dark:bg-amber-900/15 hover:bg-amber-50 dark:hover:bg-amber-900/25"
+                      )}
                     >
-                      <p className="font-bold text-amber-800 dark:text-amber-300">
-                        يوجد فرق عن إيصال المورد ({mismatched.length} بند)
-                      </p>
-                      {mismatched[0] && (
-                        <p className="text-muted-foreground line-clamp-1">
-                          {mismatched[0].materialName}: إيصال {Number(mismatched[0].dnQuantity)} / فعلي {Number(mismatched[0].arrivalQuantity)} {mismatched[0].unit}
+                      <div className="flex items-center justify-between gap-2">
+                        <p className={cn("font-bold", isResolved ? "text-emerald-800 dark:text-emerald-300" : "text-amber-800 dark:text-amber-300")}>
+                          {isResolved
+                            ? `تمت معالجة الفرق (${mismatched.length} بند)`
+                            : `فرق مفتوح عن الإيصال (${mismatched.length} بند)`}
                         </p>
+                        {!isResolved && canResolveDiscrepancy && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDeliveryToResolve(delivery);
+                            }}
+                            className="text-[10px] font-black text-emerald-700 dark:text-emerald-400 hover:underline shrink-0"
+                          >
+                            إغلاق الفرق
+                          </button>
+                        )}
+                      </div>
+                      {isResolved && delivery.discrepancyResolutionAction ? (
+                        <p className="text-muted-foreground line-clamp-1">
+                          {enumText("discrepancy_resolution_action", delivery.discrepancyResolutionAction)}
+                        </p>
+                      ) : (
+                        mismatched[0] && (
+                          <p className="text-muted-foreground line-clamp-1">
+                            {mismatched[0].materialName}: إيصال {Number(mismatched[0].dnQuantity)} / فعلي {Number(mismatched[0].arrivalQuantity)} {mismatched[0].unit}
+                          </p>
+                        )
                       )}
                     </div>
                   );
@@ -836,11 +972,37 @@ export default function ProjectDeliveries({
         isOpen={!!viewingDelivery}
         onOpenChange={(open) => !open && setViewingDelivery(null)}
         delivery={viewingDelivery}
+        canResolveDiscrepancy={canResolveDiscrepancy}
+        onResolveDiscrepancy={(d) => {
+          setViewingDelivery(null);
+          setDeliveryToResolve(d);
+        }}
+        onPrintDiscrepancyReport={(d) => {
+          setViewingDelivery(null);
+          setDeliveryToPrintReport(d);
+        }}
         onPreviewAttachment={(attachment) => {
           setViewingDelivery(null);
           setPreviewAttachment(attachment);
         }}
       />
+
+      {projectId && (
+        <>
+          <ResolveDiscrepancyDialog
+            open={!!deliveryToResolve}
+            onOpenChange={(o) => !o && setDeliveryToResolve(null)}
+            projectId={projectId}
+            delivery={deliveryToResolve}
+          />
+          <DiscrepancyReportPrintDialog
+            open={!!deliveryToPrintReport}
+            onOpenChange={(o) => !o && setDeliveryToPrintReport(null)}
+            projectId={projectId}
+            delivery={deliveryToPrintReport}
+          />
+        </>
+      )}
 
       {projectId && (
         <DeliveryFormDialog

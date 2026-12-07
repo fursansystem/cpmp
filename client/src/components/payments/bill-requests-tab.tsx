@@ -12,7 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/lib/auth";
 import { apiRequest } from "@/lib/queryClient";
-import { BILL_REQUEST_LABELS, OPEN_BILL_REQUEST, OPEN_PAYMENT_ORDER, PAYMENT_ORDER_LABELS, type PoSummary, BILL_REQUEST_STATUSES } from "@shared/payments";
+import { BILL_REQUEST_LABELS, OPEN_BILL_REQUEST, OPEN_PAYMENT_ORDER, PAYMENT_ORDER_LABELS, type PoSummary, type OpenDeliveryDiscrepancy, BILL_REQUEST_STATUSES } from "@shared/payments";
 import { cn } from "@/lib/utils";
 import { CHARGEBACK_LABELS } from "@shared/payments";
 import { ChargeInvoiceDialog, chargedOf } from "./chargebacks";
@@ -25,6 +25,7 @@ import {
   AttachmentsPanel,
   Field,
   PoCard,
+  OpenDiscrepancyAlert,
   StatusBadge,
   errorMessage,
   fmtDate,
@@ -44,6 +45,7 @@ interface Props {
   rows: any[];
   orders: any[];
   purchaseOrders: PoSummary[];
+  openDiscrepancies?: OpenDeliveryDiscrepancy[];
   chargebacks: any[];
   // Open this request's dialog (set when jumping here from a payment order)
   focusId?: string | null;
@@ -54,7 +56,7 @@ interface Props {
 const todayIso = () => new Date().toISOString().slice(0, 10);
 const num = (v: unknown) => Number(v ?? 0) || 0;
 
-export function BillRequestsTab({ ctx, projectId, rows, orders, purchaseOrders, chargebacks, focusId, onFocusHandled, onCreateOrder }: Props) {
+export function BillRequestsTab({ ctx, projectId, rows, orders, purchaseOrders, openDiscrepancies = [], chargebacks, focusId, onFocusHandled, onCreateOrder }: Props) {
   const { t } = useTranslation("payments");
   const [status, setStatus] = useState("all");
   const [search, setSearch] = useState("");
@@ -158,6 +160,7 @@ export function BillRequestsTab({ ctx, projectId, rows, orders, purchaseOrders, 
           row={selected}
           orders={orders}
           po={purchaseOrders.find((p) => p.id === selected.purchaseOrderId) ?? null}
+          openDiscrepancies={openDiscrepancies}
           chargebacks={chargebacks.filter((c) => c.billRequestId === selected.id)}
           onClose={() => setOpenId(null)}
           onCreateOrder={(id) => { setOpenId(null); onCreateOrder(id); }}
@@ -195,11 +198,17 @@ export function CreateBillRequestDialog({ ctx, defaultProjectId, open, onClose, 
   });
   const set = (k: keyof typeof form) => (v: string) => setForm((f) => ({ ...f, [k]: v }));
 
-  const { data: sources } = useQuery<{ purchaseOrders: any[]; certificates: any[]; suppliers: { id: string; name: string; taxNumber: string | null }[] }>({
+  const { data: sources } = useQuery<{ purchaseOrders: any[]; certificates: any[]; suppliers: { id: string; name: string; taxNumber: string | null }[]; openDiscrepancies?: OpenDeliveryDiscrepancy[] }>({
     queryKey: ["payments", "sources", projectId],
     queryFn: () => getJson(`/api/payments/sources?projectId=${projectId}`),
     enabled: !!projectId && open,
     meta: paymentsQuery,
+  });
+
+  const matchingDiscrepancies = (sources?.openDiscrepancies ?? []).filter((d) => {
+    if (prefill?.sourceType === "delivery" && prefill?.sourceId && d.deliveryId === prefill.sourceId) return true;
+    if (form.purchaseOrderId && d.purchaseOrderId === form.purchaseOrderId) return true;
+    return false;
   });
 
   const create = useMutation({
@@ -256,6 +265,9 @@ export function CreateBillRequestDialog({ ctx, defaultProjectId, open, onClose, 
       }
     >
         <div className="grid gap-3">
+          {matchingDiscrepancies.length > 0 && (
+            <OpenDiscrepancyAlert discrepancies={matchingDiscrepancies} />
+          )}
           <div className="space-y-1.5">
             <Label>{t("common.project")}</Label>
             <Select value={projectId} onValueChange={(v) => { setProjectId(v); setForm((f) => ({ ...f, supplierId: "", purchaseOrderId: "", certificateId: "" })); }}>
@@ -402,7 +414,7 @@ function InvoicesPanel({ ctx, row, editable, canRemove, chargebacks }: { ctx: Pa
   );
 }
 
-export function BillRequestDialog({ ctx, row, orders, po, chargebacks, onClose, onCreateOrder }: { ctx: PaymentsContext; row: any; orders: any[]; po: PoSummary | null; chargebacks: any[]; onClose: () => void; onCreateOrder: (id: string) => void }) {
+export function BillRequestDialog({ ctx, row, orders, po, openDiscrepancies = [], chargebacks, onClose, onCreateOrder }: { ctx: PaymentsContext; row: any; orders: any[]; po: PoSummary | null; openDiscrepancies?: OpenDeliveryDiscrepancy[]; chargebacks: any[]; onClose: () => void; onCreateOrder: (id: string) => void }) {
   const { t } = useTranslation("payments");
   const { toast } = useToast();
   const { user } = useAuth();
@@ -506,6 +518,11 @@ export function BillRequestDialog({ ctx, row, orders, po, chargebacks, onClose, 
       </Section>
 
       {po && <PoCard po={po} />}
+      {!po && row.sourceType === "delivery" && row.sourceId && (
+        <OpenDiscrepancyAlert
+          discrepancies={openDiscrepancies.filter((d) => d.deliveryId === row.sourceId)}
+        />
+      )}
 
       <InvoicesPanel
         ctx={ctx}

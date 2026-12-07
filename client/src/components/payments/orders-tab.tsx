@@ -40,6 +40,7 @@ import {
   PaymentDialog,
   PoCard,
   PoOverAlert,
+  OpenDiscrepancyAlert,
   poLabel,
   Section,
   Tile,
@@ -587,6 +588,17 @@ export function CreateOrderDialog({ ctx, defaultProjectId, data, draft, onClose 
             <p className="text-xs text-muted-foreground">{t("orders.linked_po")} <span className="font-mono">{poSource.poNumber}</span></p>
           )}
           {effPoId && poSummary && <PoCard po={poSummary} />}
+          {!effPoId && (() => {
+            const linkedDeliveryId =
+              pre?.sourceType === "delivery"
+                ? pre.sourceId
+                : billForPo?.sourceType === "delivery"
+                  ? billForPo.sourceId
+                  : null;
+            if (!linkedDeliveryId) return null;
+            const deliveryDiscs = (data.openDiscrepancies ?? []).filter((d) => d.deliveryId === linkedDeliveryId);
+            return deliveryDiscs.length > 0 ? <OpenDiscrepancyAlert discrepancies={deliveryDiscs} /> : null;
+          })()}
           {poOver && !poSummary?.over && <PoOverAlert po={{ poNumber: poSource?.poNumber ?? poSummary?.poNumber ?? "", value: poValue }} projected={projectedCommitted} />}
           {isSourced(kind) && (
             <div className="space-y-1.5">
@@ -1016,6 +1028,11 @@ function OrderDialog({ ctx, row, data, onClose, onOpenBillRequest }: { ctx: Paym
       </Section>
 
       {poForOrder && <PoCard po={poForOrder} />}
+      {!poForOrder && row.sourceType === "delivery" && row.sourceId && (
+        <OpenDiscrepancyAlert
+          discrepancies={(data.openDiscrepancies ?? []).filter((d) => d.deliveryId === row.sourceId)}
+        />
+      )}
 
       <Section title={t("orders.approval_title")}>
         <TileRow>

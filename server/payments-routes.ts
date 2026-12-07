@@ -15,6 +15,8 @@ import {
   projects,
   purchaseOrders,
   poItems,
+  deliveries,
+  deliveryItems,
   suppliers,
   progressPaymentCertificates,
   paymentBillRequests,
@@ -67,6 +69,7 @@ import {
   isPoOver,
   poCommitted,
   type PoSummary,
+  type OpenDeliveryDiscrepancy,
   SOURCE_TYPES,
   FINE_STATUSES,
   LIABLE_PARTIES,
@@ -954,13 +957,77 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     return Array.from(ctx.projectIds);
   };
 
+  // Active warehouse deliveries whose supplier DN differs from physically received quantity
+  // and has not yet been resolved. Surfaced as an advisory warning in payments — never a block.
+  async function fetchOpenDeliveryDiscrepancies(ids: string[]): Promise<OpenDeliveryDiscrepancy[]> {
+    if (ids.length === 0) return [];
+    const rows = await db
+      .select({
+        delivery: deliveries,
+        poNumber: purchaseOrders.poNumber,
+      })
+      .from(deliveries)
+      .leftJoin(purchaseOrders, eq(deliveries.purchaseOrderId, purchaseOrders.id))
+      .where(
+        and(
+          inArray(deliveries.projectId, ids),
+          ne(deliveries.status, "cancelled"),
+          eq(deliveries.hasDiscrepancy, true),
+          eq(deliveries.discrepancyStatus, "open"),
+        )
+      )
+      .orderBy(desc(deliveries.arrivalDate));
+    if (rows.length === 0) return [];
+
+    const deliveryIds = rows.map((r) => r.delivery.id);
+    const items = await db
+      .select()
+      .from(deliveryItems)
+      .where(inArray(deliveryItems.deliveryId, deliveryIds));
+
+    return rows
+      .map((r) => {
+        const mismatched = items
+          .filter(
+            (it) =>
+              it.deliveryId === r.delivery.id &&
+              it.dnQuantity != null &&
+              Math.abs(n(it.arrivalQuantity) - n(it.dnQuantity)) > 0.0001
+          )
+          .map((it) => {
+            const actual = n(it.arrivalQuantity);
+            const dn = n(it.dnQuantity);
+            return {
+              materialName: it.materialName,
+              unit: it.unit,
+              dnQuantity: dn,
+              arrivalQuantity: actual,
+              variance: Number((actual - dn).toFixed(2)),
+              discrepancyType: it.discrepancyType ?? null,
+              discrepancyNotes: it.discrepancyNotes ?? null,
+            };
+          });
+        return {
+          deliveryId: r.delivery.id,
+          projectId: r.delivery.projectId,
+          shipmentNumber: r.delivery.shipmentNumber,
+          purchaseOrderId: r.delivery.purchaseOrderId ?? null,
+          poNumber: r.poNumber ?? null,
+          supplierName: r.delivery.supplier,
+          arrivalDate: r.delivery.arrivalDate,
+          items: mismatched,
+        };
+      })
+      .filter((d) => d.items.length > 0);
+  }
+
   // Per purchase order: its value against what has been received, invoiced, ordered and paid. Every
   // non-cancelled PO of the projects in scope is listed, whether or not payments have touched it, so the
   // reports start from the purchasing section rather than from payment records. Purely a view: nothing
   // here blocks a payment.
-  async function buildPoSummaries(ctx: Ctx, ids: string[]): Promise<PoSummary[]> {
+  async function buildPoSummaries(ctx: Ctx, ids: string[], preloadedDiscrepancies?: OpenDeliveryDiscrepancy[]): Promise<PoSummary[]> {
     if (ids.length === 0) return [];
-    const [pos, bills, orders] = await Promise.all([
+    const [pos, bills, orders, openDiscrepancies] = await Promise.all([
       db
         .select({
           id: purchaseOrders.id,
@@ -977,6 +1044,7 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
         .where(and(inArray(purchaseOrders.projectId, ids), sql`${purchaseOrders.status} <> 'cancelled'`)),
       db.select().from(paymentBillRequests).where(and(inArray(paymentBillRequests.projectId, ids), isNotNull(paymentBillRequests.purchaseOrderId))),
       db.select().from(paymentOrders).where(and(inArray(paymentOrders.projectId, ids), isNotNull(paymentOrders.purchaseOrderId))),
+      preloadedDiscrepancies ? Promise.resolve(preloadedDiscrepancies) : fetchOpenDeliveryDiscrepancies(ids),
     ]);
     if (pos.length === 0) return [];
 
@@ -1004,6 +1072,7 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       const ordered = mine.reduce((s, o) => s + n(o.amount), 0);
       const paid = mine.filter((o) => o.status === "paid").reduce((s, o) => s + n(o.amount), 0);
       const advances = mine.filter((o) => o.purpose === "advance").reduce((s, o) => s + n(o.amount), 0);
+      const poDiscrepancies = openDiscrepancies.filter((d) => d.purchaseOrderId === po.id);
 
       const lines = items.filter((i) => i.poId === po.id);
       // value of what has actually been received (never more than ordered on a line)
@@ -1033,6 +1102,8 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
         linked: linkedBills.length > 0 || mine.length > 0,
         noActivity: !isDraft && linkedBills.length === 0 && mine.length === 0,
         goodsNotInvoiced: isDraft ? 0 : Math.max(0, receivedValue - invoiced),
+        openDiscrepancyCount: poDiscrepancies.length,
+        openDiscrepancies: poDiscrepancies,
       };
     }).sort((a, b) => a.projectName.localeCompare(b.projectName) || a.poNumber.localeCompare(b.poNumber));
   }
@@ -1192,6 +1263,7 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     ]);
     const occupiedSubCertIds = new Set(standingSubCertOrders.map((r) => r.certId).filter(Boolean) as string[]);
     const availableSubCerts = projectSubCerts.filter((c) => !occupiedSubCertIds.has(c.id));
+    const openDiscrepancies = await fetchOpenDeliveryDiscrepancies([projectId]);
     res.json({
       purchaseOrders: pos,
       certificates: certs,
@@ -1199,13 +1271,14 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       subcontractors: projectSubs,
       subcontractorContracts: projectContracts,
       subcontractorCertificates: availableSubCerts,
+      openDiscrepancies,
     });
   }));
 
   // ---- Everything the page shows, in one round trip ----
   app.get(`${base}/overview`, route(async (req, res, ctx) => {
     const ids = scopedIds(ctx, req.query.projectId);
-    if (ids.length === 0) return res.json({ billRequests: [], orders: [], subcontractorCertificates: [], subcontractors: [], subcontractorContracts: [], chargebacks: [], permits: [], fines: [], purchaseOrders: [], suppliers: [] });
+    if (ids.length === 0) return res.json({ billRequests: [], orders: [], subcontractorCertificates: [], subcontractors: [], subcontractorContracts: [], chargebacks: [], permits: [], fines: [], purchaseOrders: [], openDiscrepancies: [], suppliers: [] });
 
     const supplierRows = await db
       .select({ id: suppliers.id, projectId: suppliers.projectId, name: suppliers.supplierName, taxNumber: suppliers.taxNumber })
@@ -1302,7 +1375,13 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
         ...f,
         subcontractorName: subcontractorRows.find((s) => s.id === f.subcontractorId)?.name ?? null,
       })),
-      purchaseOrders: await buildPoSummaries(ctx, ids),
+      ...(await (async () => {
+        const openDiscrepancies = await fetchOpenDeliveryDiscrepancies(ids);
+        return {
+          purchaseOrders: await buildPoSummaries(ctx, ids, openDiscrepancies),
+          openDiscrepancies,
+        };
+      })()),
       suppliers: supplierRows,
     });
   }));

@@ -453,6 +453,19 @@ export const InventoryPermissions = {
     return user.role === "developer_admin" || user.role === "org_admin";
   },
 
+  // Closing/resolving a receipt discrepancy is a management/procurement control action:
+  // admins or project approver positions (PM / configured approvers).
+  canResolveDiscrepancy(
+    user: PermissionUser,
+    project: PermissionProject,
+    userOrgId: string | null | undefined,
+    isApproverPosition: boolean
+  ): boolean {
+    if (user.role === "super_admin") return true;
+    if (!this.canView(user, project, userOrgId)) return false;
+    return isApproverPosition || user.role === "developer_admin" || user.role === "org_admin";
+  },
+
   forProject(
     user: PermissionUser,
     project: PermissionProject,
@@ -472,6 +485,7 @@ export const InventoryPermissions = {
       canManageApprovers: this.canManageApprovers(user, project, userOrgId),
       canEditDelivery: this.canEditDelivery(user, project, userOrgId),
       canCancelDelivery: this.canCancelDelivery(user, project, userOrgId),
+      canResolveDiscrepancy: this.canResolveDiscrepancy(user, project, userOrgId, isApproverPosition),
     };
   },
 };
