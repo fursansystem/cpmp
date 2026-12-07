@@ -653,6 +653,93 @@ class NotificationService {
     }
   }
 
+  async notifyDeliveryDiscrepancyResolved(params: {
+    projectId: string;
+    shipmentNumber: string;
+    poNumber?: string | null;
+    resolvedByName: string;
+    resolvedByUserId: string;
+    resolutionAction: string;
+    resolutionNotes: string;
+    createdByUserId?: string | null;
+  }) {
+    try {
+      const project = await storage.getProject(params.projectId);
+      if (!project) return;
+
+      const orgIds = Array.from(
+        new Set([project.organizationId, project.contractorId].filter(Boolean) as string[])
+      );
+      const recipients = new Set<string>();
+      if (params.createdByUserId && params.createdByUserId !== params.resolvedByUserId) {
+        recipients.add(params.createdByUserId);
+      }
+
+      const relevantTitles = [
+        "project manager",
+        "مدير مشروع",
+        "procurement",
+        "مشتريات",
+        "accountant",
+        "محاسب",
+        "finance",
+        "مالي",
+        "storekeeper",
+        "أمين مستودع",
+      ];
+      const excludeTitles = ["quantity surveyor", "حاسب كميات"];
+      const allUsers = await storage.getAllUsers();
+      const userById = new Map(allUsers.map((u) => [u.id, u]));
+
+      for (const orgId of orgIds) {
+        const members = await storage.getTeamMembersByOrganization(orgId);
+        for (const tm of members) {
+          const pos = (tm.position || "").trim().toLowerCase();
+          const isRelevantPos =
+            Boolean(pos) &&
+            !excludeTitles.some((ex) => pos.includes(ex)) &&
+            relevantTitles.some((t) => pos.includes(t));
+
+          const tmUsers = await storage.getTeamMemberUsers(tm.id);
+          for (const tmUser of tmUsers) {
+            if (tmUser.userId === params.resolvedByUserId) continue;
+            const user = userById.get(tmUser.userId);
+            if (!user || !user.isActive) continue;
+            const isOrgAdmin = user.role === "org_admin" || user.role === "developer_admin";
+            if (isRelevantPos || isOrgAdmin) recipients.add(tmUser.userId);
+          }
+        }
+      }
+
+      if (recipients.size === 0) return;
+
+      const poPart = params.poNumber ? ` (${params.poNumber})` : "";
+      const actionLabel = enumLabel("discrepancy_resolution_action", params.resolutionAction);
+      const link = `/projects/${params.projectId}/deliveries?q=${encodeURIComponent(params.shipmentNumber)}`;
+
+      for (const userId of Array.from(recipients)) {
+        await this.createAndSend({
+          userId,
+          type: "success",
+          title: translate("notifications", "warehouse.discrepancy_resolved_title", {
+            shipmentNumber: params.shipmentNumber,
+          }),
+          message: translate("notifications", "warehouse.discrepancy_resolved_message", {
+            resolvedByName: params.resolvedByName,
+            shipmentNumber: params.shipmentNumber,
+            poPart,
+            actionLabel,
+            notes: params.resolutionNotes,
+          }),
+          projectId: params.projectId,
+          link,
+        });
+      }
+    } catch (error) {
+      console.error("[notifyDeliveryDiscrepancyResolved] Failed:", error);
+    }
+  }
+
   // ==================== PROCUREMENT ====================
 
   // Helper: find project managers (and optionally a specific user) for a project's organisations.

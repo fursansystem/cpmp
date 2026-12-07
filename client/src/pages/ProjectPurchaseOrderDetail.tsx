@@ -39,6 +39,8 @@ import { PoDetailsPrintDialog } from "@/components/procurement/po-details-print-
 import { ReceivePoDialog } from "@/components/procurement/receive-po-dialog";
 import { QuotationDetailsDialog } from "@/components/procurement/quotation-details-dialog";
 import { RefLink } from "@/components/procurement/ref-link";
+import { ResolveDiscrepancyDialog } from "@/components/warehouse/resolve-discrepancy-dialog";
+import { DiscrepancyReportPrintDialog } from "@/components/warehouse/discrepancy-report-print-dialog";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
 import { cn } from "@/lib/utils";
@@ -87,11 +89,19 @@ export default function ProjectPurchaseOrderDetail() {
   const [approveOpen, setApproveOpen] = useState(false);
   const [receiveOpen, setReceiveOpen] = useState(false);
   const [viewQuotationId, setViewQuotationId] = useState<string | null>(null);
+  const [resolvingReceipt, setResolvingReceipt] = useState<any | null>(null);
+  const [printingReceipt, setPrintingReceipt] = useState<any | null>(null);
 
   const { data: po, isLoading } = useQuery<any>({
     queryKey: ["/api/purchase-orders", poId],
     enabled: !!poId,
   });
+
+  const { data: inventoryPerms } = useQuery<{ canResolveDiscrepancy?: boolean }>({
+    queryKey: ["/api/projects", projectId, "inventory-permissions"],
+    enabled: !!projectId,
+  });
+  const canResolveDiscrepancy = Boolean(inventoryPerms?.canResolveDiscrepancy);
 
   const { data: workflowPerms } = useQuery<
     Record<string, { allowed: boolean; hasConfig: boolean; assignedMembers: { id: string; name: string }[] }>
@@ -659,10 +669,17 @@ export default function ProjectPurchaseOrderDetail() {
                         </Badge>
                       )}
                       {!isCancelled && r.hasDiscrepancy && (
-                        <Badge className="rounded-full border-none bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 text-[10px] font-bold gap-1">
-                          <AlertTriangle className="w-3 h-3" />
-                          فرق استلام
-                        </Badge>
+                        r.discrepancyStatus === "resolved" ? (
+                          <Badge className="rounded-full border-none bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300 text-[10px] font-bold gap-1">
+                            <CheckCircle2 className="w-3 h-3" />
+                            فرق مُعالج
+                          </Badge>
+                        ) : (
+                          <Badge className="rounded-full border-none bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 text-[10px] font-bold gap-1">
+                            <AlertTriangle className="w-3 h-3" />
+                            فرق استلام مفتوح
+                          </Badge>
+                        )
                       )}
                       <span className="text-xs text-muted-foreground">{r.arrivalDate}</span>
                     </div>
@@ -700,6 +717,37 @@ export default function ProjectPurchaseOrderDetail() {
                           <Paperclip className="w-3 h-3" />
                           إثبات الفرق
                         </a>
+                      )}
+                      {r.resolutionDocument && (
+                        <a
+                          href={r.resolutionDocument.fileUrl || "#"}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-center gap-1 font-bold text-emerald-700 dark:text-emerald-400 hover:underline"
+                        >
+                          <Paperclip className="w-3 h-3" />
+                          مستند الإغلاق
+                        </a>
+                      )}
+                      {r.hasDiscrepancy && (
+                        <button
+                          type="button"
+                          onClick={() => setPrintingReceipt(r)}
+                          className="flex items-center gap-1 font-bold text-foreground/80 hover:text-primary"
+                        >
+                          <Printer className="w-3 h-3" />
+                          محضر الفرق
+                        </button>
+                      )}
+                      {!isCancelled && r.hasDiscrepancy && r.discrepancyStatus === "open" && canResolveDiscrepancy && (
+                        <button
+                          type="button"
+                          onClick={() => setResolvingReceipt({ ...r, purchaseOrderNumber: po.poNumber })}
+                          className="flex items-center gap-1 font-bold text-emerald-700 dark:text-emerald-400 hover:underline"
+                        >
+                          <CheckCircle2 className="w-3 h-3" />
+                          إغلاق الفرق
+                        </button>
                       )}
                     </div>
                   </div>
@@ -744,6 +792,14 @@ export default function ProjectPurchaseOrderDetail() {
                           {li.discrepancyNotes && <span className="text-muted-foreground">{li.discrepancyNotes}</span>}
                         </p>
                       ))}
+                      {r.discrepancyStatus === "resolved" && (
+                        <p className="text-[11px] text-emerald-800 dark:text-emerald-300 font-medium pt-1 border-t border-emerald-500/20">
+                          <span className="font-black">الإغلاق:</span>{" "}
+                          {r.discrepancyResolutionAction ? enumText("discrepancy_resolution_action", r.discrepancyResolutionAction) : ""}
+                          {r.discrepancyResolutionNotes ? ` — ${r.discrepancyResolutionNotes}` : ""}
+                          {r.discrepancyResolvedByName ? ` · بواسطة: ${r.discrepancyResolvedByName}` : ""}
+                        </p>
+                      )}
                     </div>
                   )}
                   {isCancelled && (r.cancellationReason || r.cancelledByName) && (
@@ -776,6 +832,22 @@ export default function ProjectPurchaseOrderDetail() {
         onOpenChange={setReceiveOpen}
         projectId={projectId || ""}
         po={po}
+      />
+
+      <ResolveDiscrepancyDialog
+        open={!!resolvingReceipt}
+        onOpenChange={(o) => !o && setResolvingReceipt(null)}
+        projectId={projectId || ""}
+        delivery={resolvingReceipt}
+      />
+
+      <DiscrepancyReportPrintDialog
+        open={!!printingReceipt}
+        onOpenChange={(o) => !o && setPrintingReceipt(null)}
+        projectId={projectId || ""}
+        delivery={printingReceipt}
+        poNumber={po.poNumber}
+        supplierName={po.supplierName}
       />
 
       <AlertDialog open={approveOpen} onOpenChange={setApproveOpen}>

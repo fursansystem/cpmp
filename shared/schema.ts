@@ -639,6 +639,12 @@ export const deliveries = pgTable("deliveries", {
   hasDiscrepancy: boolean("has_discrepancy").notNull().default(false), // وجود فرق استلام
   discrepancyStatus: text("discrepancy_status").notNull().default("none"), // 'none' | 'open' | 'resolved'
   discrepancyEvidenceId: varchar("discrepancy_evidence_id").references(() => documents.id, { onDelete: "set null" }), // مرفق إثبات الفرق
+  // Level 2 resolution fields: how and by whom the discrepancy was closed.
+  discrepancyResolutionAction: text("discrepancy_resolution_action"), // نوع التسوية / الإغلاق
+  discrepancyResolutionNotes: text("discrepancy_resolution_notes"), // ملاحظات التسوية
+  discrepancyResolutionDocId: varchar("discrepancy_resolution_doc_id").references(() => documents.id, { onDelete: "set null" }), // مستند الإغلاق (إشعار دائن / مراسلة)
+  discrepancyResolvedBy: varchar("discrepancy_resolved_by").references(() => users.id, { onDelete: "set null" }), // أُغلق بواسطة
+  discrepancyResolvedAt: timestamp("discrepancy_resolved_at"), // تاريخ الإغلاق
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
@@ -1922,6 +1928,25 @@ export const DISCREPANCY_TYPE_LABELS: Record<DiscrepancyType, string> = enumMap(
 export const DISCREPANCY_STATUSES = ["none", "open", "resolved"] as const;
 export type DiscrepancyStatus = typeof DISCREPANCY_STATUSES[number];
 
+export const DISCREPANCY_RESOLUTION_ACTIONS = [
+  "replaced_shipment",
+  "credit_note",
+  "accepted_adjustment",
+  "supplier_return",
+] as const;
+export type DiscrepancyResolutionAction = typeof DISCREPANCY_RESOLUTION_ACTIONS[number];
+export const DISCREPANCY_RESOLUTION_ACTION_LABELS: Record<DiscrepancyResolutionAction, string> = enumMap(
+  "discrepancy_resolution_action",
+  DISCREPANCY_RESOLUTION_ACTIONS
+);
+
+export const resolveDeliveryDiscrepancySchema = z.object({
+  resolutionAction: z.enum(DISCREPANCY_RESOLUTION_ACTIONS),
+  resolutionNotes: z.string().trim().min(1, "ملاحظات معالجة وإغلاق الفرق مطلوبة").max(1000),
+  resolutionDocId: z.string().optional().nullable().transform((v) => (v === "" ? null : v)),
+});
+export type ResolveDeliveryDiscrepancyInput = z.infer<typeof resolveDeliveryDiscrepancySchema>;
+
 export const insertDeliverySchema = createInsertSchema(deliveries, {
   projectId: z.string().min(1, "Project ID is required"),
   shipmentNumber: z.string().optional(),
@@ -1941,6 +1966,11 @@ export const insertDeliverySchema = createInsertSchema(deliveries, {
   cancellationReason: true,
   hasDiscrepancy: true,
   discrepancyStatus: true,
+  discrepancyResolutionAction: true,
+  discrepancyResolutionNotes: true,
+  discrepancyResolutionDocId: true,
+  discrepancyResolvedBy: true,
+  discrepancyResolvedAt: true,
 }).extend({
   id: z.string().optional(),
   createdAt: z.coerce.date().optional(),

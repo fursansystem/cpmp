@@ -29,7 +29,7 @@ import {
   insertPurposeSchema, updatePurposeSchema,
   insertRequestTypeSchema, updateRequestTypeSchema,
   insertProjectFolderSchema, updateProjectFolderSchema, updateDocumentSchema,
-  insertDeliverySchema, updateDeliverySchema, cancelDeliverySchema, insertDeliveryItemSchema, updateDeliveryItemSchema, insertRequestDeliverySchema,
+  insertDeliverySchema, updateDeliverySchema, cancelDeliverySchema, resolveDeliveryDiscrepancySchema, insertDeliveryItemSchema, updateDeliveryItemSchema, insertRequestDeliverySchema,
   insertRequestSupplierSchema, insertRequestMaterialSchema,
   insertMaterialSchema, updateMaterialSchema, insertSupplierSchema, updateSupplierSchema, insertMaterialSupplierSchema, updateMaterialSupplierSchema,
   insertSupplierAttachmentSchema, insertMaterialAttachmentSchema,
@@ -827,6 +827,94 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       res.json(outcome);
+    } catch (error) {
+      handleError(res, error);
+    }
+  });
+
+  // Closes an open warehouse receipt discrepancy with an explicit settlement action,
+  // written notes, and optional supporting document (e.g. supplier credit note).
+  app.post("/api/deliveries/:id/resolve-discrepancy", async (req, res) => {
+    try {
+      const existing = await storage.getDelivery(req.params.id);
+      if (!existing) return res.status(404).json({ error: "التوريد غير موجود" });
+
+      const ctx = await getInventoryContext(req, existing.projectId);
+      if (!ctx) return res.status(401).json({ error: "Authentication required" });
+      if (!ctx.permissions.canResolveDiscrepancy) {
+        return res.status(403).json({
+          error: "إغلاق ومعالجة فروقات الاستلام مخصص للإدارة أو المناصب المعتمدة في المشروع فقط.",
+        });
+      }
+
+      const validated = resolveDeliveryDiscrepancySchema.parse(req.body);
+      const updated = await storage.resolveDeliveryDiscrepancy(
+        req.params.id,
+        ctx.currentUser.user.id,
+        validated
+      );
+
+      if (validated.resolutionDocId) {
+        await attachUsageToDocument(
+          validated.resolutionDocId,
+          {
+            docType: "delivery_note",
+            entityType: "delivery",
+            entityId: updated.id,
+            entityRef: updated.shipmentNumber,
+            partyType: updated.supplier ? "supplier" : null,
+            partyId: updated.supplierId ?? null,
+            partyName: updated.supplier || null,
+            linkUrl: `/projects/${updated.projectId}/deliveries`,
+            sourceTable: "deliveries",
+            sourceId: updated.id,
+          },
+          { actorUserId: ctx.currentUser.user.id, extraTags: ["discrepancy_resolution"] },
+        );
+      }
+
+      const linkedPo = updated.purchaseOrderId ? await storage.getPurchaseOrder(updated.purchaseOrderId) : null;
+      const actor = req.user as User | undefined;
+      const actorName = actor?.fullName || actor?.username || ctx.currentUser.user.id;
+
+      void recordAuditEvent({
+        userId: ctx.currentUser.user.id,
+        projectId: updated.projectId,
+        module: "PROCUREMENT",
+        entityType: "DELIVERY",
+        entityId: updated.id,
+        entityDisplayRef: updated.shipmentNumber,
+        actionType: "APPROVE",
+        eventCategory: "OPERATIONAL",
+        eventCode: "WAREHOUSE.DELIVERY.DISCREPANCY_RESOLVED",
+        riskLevel: "MEDIUM",
+        description: `إغلاق فرق الاستلام على الشحنة ${updated.shipmentNumber}${linkedPo ? ` (${linkedPo.poNumber})` : ""} — الإجراء: ${validated.resolutionAction} — ${validated.resolutionNotes}`,
+        beforeState: {
+          discrepancyStatus: existing.discrepancyStatus,
+        },
+        afterState: {
+          discrepancyStatus: updated.discrepancyStatus,
+          discrepancyResolutionAction: updated.discrepancyResolutionAction,
+          discrepancyResolutionNotes: updated.discrepancyResolutionNotes,
+          discrepancyResolutionDocId: updated.discrepancyResolutionDocId,
+        },
+        relatedRecords: linkedPo
+          ? [{ entityType: "PURCHASE_ORDER", entityId: linkedPo.id, ref: linkedPo.poNumber, role: "SOURCE_PURCHASE_ORDER" }]
+          : [],
+      });
+
+      notificationService.notifyDeliveryDiscrepancyResolved({
+        projectId: updated.projectId,
+        shipmentNumber: updated.shipmentNumber,
+        poNumber: linkedPo?.poNumber ?? null,
+        resolvedByName: actorName,
+        resolvedByUserId: ctx.currentUser.user.id,
+        resolutionAction: validated.resolutionAction,
+        resolutionNotes: validated.resolutionNotes,
+        createdByUserId: linkedPo?.createdBy ?? null,
+      });
+
+      res.json(updated);
     } catch (error) {
       handleError(res, error);
     }
@@ -3386,6 +3474,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
               ...ev,
               fileData: mapUrl(ev.fileData) as string,
               fileUrl: mapUrl(ev.fileUrl)
+            }
+          };
+        }
+        if ((d as any).resolutionAttachment) {
+          const resDoc = (d as any).resolutionAttachment;
+          mappedD = {
+            ...mappedD,
+            resolutionAttachment: {
+              ...resDoc,
+              fileData: mapUrl(resDoc.fileData) as string,
+              fileUrl: mapUrl(resDoc.fileUrl)
             }
           };
         }

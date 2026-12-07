@@ -87,7 +87,9 @@
     "min_stock_label": "Min level",
     "low_stock_message": "Balance fell below minimum level — {{summary}}",
     "discrepancy_title": "Warehouse Receipt Discrepancy ({{shipmentNumber}})",
-    "discrepancy_message": "{{receivedByName}} recorded a variance between supplier DN and actual received on {{shipmentNumber}}{{poPart}} — {{summary}}"
+    "discrepancy_message": "{{receivedByName}} recorded a variance between supplier DN and actual received on {{shipmentNumber}}{{poPart}} — {{summary}}",
+    "discrepancy_resolved_title": "Receipt Discrepancy Resolved ({{shipmentNumber}})",
+    "discrepancy_resolved_message": "{{resolvedByName}} closed the receipt discrepancy on {{shipmentNumber}}{{poPart}} — {{actionLabel}}: {{notes}}"
   },
   "payments": {
     "bills_review": "Original invoices received for review",

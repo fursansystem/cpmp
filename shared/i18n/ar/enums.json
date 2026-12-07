@@ -128,6 +128,12 @@
     "overage": "زيادة عن الإيصال",
     "wrong_item": "صنف غير مطابق"
   },
+  "discrepancy_resolution_action": {
+    "replaced_shipment": "تعويض النقص بشحنة لاحقة",
+    "credit_note": "إصدار إشعار دائن / تعديل فاتورة المورد",
+    "accepted_adjustment": "مقبول بتسوية / تعديل أمر الشراء",
+    "supplier_return": "إرجاع الزيادة أو التالف للمورد"
+  },
   "manual_movement": {
     "adjustment_in": "تسوية جرد - زيادة",
     "adjustment_out": "تسوية جرد - نقص",

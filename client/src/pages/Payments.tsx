@@ -250,7 +250,7 @@ export default function Payments() {
           ) : (
             <>
               <TabsContent value="bills">
-                <BillRequestsTab ctx={ctx} projectId={projectId} rows={overview.billRequests} orders={overview.orders} purchaseOrders={overview.purchaseOrders} chargebacks={overview.chargebacks ?? []} focusId={focusBillId} onFocusHandled={() => setFocusBillId(null)} onCreateOrder={(id) => startOrder({ billRequestId: id })} />
+                <BillRequestsTab ctx={ctx} projectId={projectId} rows={overview.billRequests} orders={overview.orders} purchaseOrders={overview.purchaseOrders} openDiscrepancies={overview.openDiscrepancies ?? []} chargebacks={overview.chargebacks ?? []} focusId={focusBillId} onFocusHandled={() => setFocusBillId(null)} onCreateOrder={(id) => startOrder({ billRequestId: id })} />
               </TabsContent>
               <TabsContent value="orders">
                 <OrdersTab ctx={ctx} projectId={projectId} data={overview} draft={draft} onDraftClose={() => setDraft(null)} onStartDraft={() => setDraft({})} onOpenBillRequest={(id) => { setFocusBillId(id); setTab("bills"); }} requesterAction={<PaymentActionButtons context={{ projectId: projectId === "all" ? "" : projectId }} size="default" />} />

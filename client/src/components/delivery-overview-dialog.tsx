@@ -5,7 +5,7 @@ import {
   DialogTitle,
   DialogDescription,
 } from "@/components/ui/dialog";
-import { Truck, Paperclip, FileSpreadsheet, ChevronRight, X, AlertTriangle, Camera } from "lucide-react";
+import { Truck, Paperclip, FileSpreadsheet, ChevronRight, X, AlertTriangle, Camera, CheckCircle2, Printer } from "lucide-react";
 import { enumText } from "@/lib/enums";
 import {
   Table,
@@ -23,6 +23,9 @@ interface DeliveryOverviewDialogProps {
   onOpenChange: (open: boolean) => void;
   delivery: any;
   onPreviewAttachment?: (attachment: any) => void;
+  canResolveDiscrepancy?: boolean;
+  onResolveDiscrepancy?: (delivery: any) => void;
+  onPrintDiscrepancyReport?: (delivery: any) => void;
 }
 
 export function DeliveryOverviewDialog({
@@ -30,6 +33,9 @@ export function DeliveryOverviewDialog({
   onOpenChange,
   delivery,
   onPreviewAttachment,
+  canResolveDiscrepancy,
+  onResolveDiscrepancy,
+  onPrintDiscrepancyReport,
 }: DeliveryOverviewDialogProps) {
   if (!delivery) return null;
 
@@ -99,17 +105,42 @@ export function DeliveryOverviewDialog({
           )}
 
           {delivery.status !== "cancelled" && hasAnyDiscrepancy && (
-            <div className="mb-4 rounded-2xl border border-amber-500/40 bg-amber-50/70 dark:bg-amber-900/15 p-3.5 text-xs flex items-start gap-2.5">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-              <div className="space-y-0.5">
-                <p className="font-black text-amber-800 dark:text-amber-300">
-                  توريد يحتوي على فرق بين إيصال المورد والمستلم الفعلي
+            delivery.discrepancyStatus === "resolved" ? (
+              <div className="mb-4 rounded-2xl border border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-900/15 p-3.5 text-xs space-y-1">
+                <p className="font-black text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  تمت معالجة وإغلاق فرق الاستلام
                 </p>
-                <p className="text-[11px] text-muted-foreground">
-                  الكمية المستلمة فعليًا فقط هي المضافة للمخزون وأمر الشراء؛ وكمية الإيصال موثّقة أدناه للمطابقة المالية.
-                </p>
+                {delivery.discrepancyResolutionAction && (
+                  <p className="text-foreground/85">
+                    <span className="font-bold">إجراء التسوية:</span>{" "}
+                    {enumText("discrepancy_resolution_action", delivery.discrepancyResolutionAction)}
+                  </p>
+                )}
+                {delivery.discrepancyResolutionNotes && (
+                  <p className="text-muted-foreground">{delivery.discrepancyResolutionNotes}</p>
+                )}
+                {(delivery.discrepancyResolvedByName || delivery.discrepancyResolvedAt) && (
+                  <p className="text-[11px] text-muted-foreground pt-0.5">
+                    {delivery.discrepancyResolvedByName ? `بواسطة: ${delivery.discrepancyResolvedByName}` : ""}
+                    {delivery.discrepancyResolvedByName && delivery.discrepancyResolvedAt ? " · " : ""}
+                    {delivery.discrepancyResolvedAt ? formatGMT3(delivery.discrepancyResolvedAt, "MMM d, yyyy HH:mm") : ""}
+                  </p>
+                )}
               </div>
-            </div>
+            ) : (
+              <div className="mb-4 rounded-2xl border border-amber-500/40 bg-amber-50/70 dark:bg-amber-900/15 p-3.5 text-xs flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <p className="font-black text-amber-800 dark:text-amber-300">
+                    توريد يحتوي على فرق مفتوح بين إيصال المورد والمستلم الفعلي
+                  </p>
+                  <p className="text-[11px] text-muted-foreground">
+                    الكمية المستلمة فعليًا فقط هي المضافة للمخزون وأمر الشراء؛ وكمية الإيصال موثّقة أدناه للمطابقة المالية.
+                  </p>
+                </div>
+              </div>
+            )
           )}
           {/* Metadata Cards */}
           <div className="grid grid-cols-2 gap-2 mb-6">
@@ -303,10 +334,62 @@ export function DeliveryOverviewDialog({
             </div>
           )}
 
-          <div className="mt-4 flex justify-end">
+          {delivery.resolutionAttachment && (
+            <div className="mt-3">
+              <div
+                className="group p-3 bg-emerald-500/5 rounded-[1.5rem] border border-dashed border-emerald-500/35 hover:border-emerald-500 hover:bg-emerald-500/10 transition-all duration-300 cursor-pointer flex items-center justify-between"
+                onClick={() => onPreviewAttachment?.(delivery.resolutionAttachment)}
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 bg-white dark:bg-background rounded-lg flex items-center justify-center border-none shadow-sm group-hover:bg-emerald-600 group-hover:text-white transition-all duration-300">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 group-hover:text-white" />
+                  </div>
+                  <div>
+                    <span className="text-[8px] font-black uppercase tracking-widest text-emerald-700 dark:text-emerald-400 block mb-0.5">
+                      مستند إغلاق الفرق · Resolution Document
+                    </span>
+                    <span className="font-black text-[11px] text-foreground uppercase tracking-tight truncate max-w-[240px] block">
+                      {delivery.resolutionAttachment.fileName || delivery.resolutionAttachment.name || "View Document"}
+                    </span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-400 font-black text-[9px] uppercase tracking-widest me-1">
+                  Preview
+                  <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-1 transition-transform rtl:rotate-180" />
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+            {hasAnyDiscrepancy && onPrintDiscrepancyReport && (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => onPrintDiscrepancyReport(delivery)}
+                className="h-11 rounded-[1.5rem] font-bold text-xs gap-1.5 border-amber-500/40 text-amber-800 dark:text-amber-300"
+              >
+                <Printer className="w-4 h-4" />
+                طباعة محضر الفرق
+              </Button>
+            )}
+            {delivery.status !== "cancelled" &&
+              hasAnyDiscrepancy &&
+              delivery.discrepancyStatus === "open" &&
+              canResolveDiscrepancy &&
+              onResolveDiscrepancy && (
+                <Button
+                  type="button"
+                  onClick={() => onResolveDiscrepancy(delivery)}
+                  className="h-11 rounded-[1.5rem] font-bold text-xs gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  معالجة وإغلاق الفرق
+                </Button>
+              )}
             <Button
               onClick={() => onOpenChange(false)}
-              className="px-10 h-12 rounded-[1.5rem] font-black text-[11px] uppercase tracking-[0.2em] bg-foreground hover:bg-foreground/90 text-background shadow-xl transition-all active:scale-95"
+              className="px-10 h-11 rounded-[1.5rem] font-black text-[11px] uppercase tracking-[0.2em] bg-foreground hover:bg-foreground/90 text-background shadow-xl transition-all active:scale-95"
             >
               Close
             </Button>

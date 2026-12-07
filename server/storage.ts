@@ -81,7 +81,7 @@ import {
   type StockTransferItem, type InsertStockTransferItem,
   type InventoryApproverPosition, type InsertInventoryApproverPosition,
   type CreatePoReceiptInput, type CreateMaterialIssue, type CreateManualStockMovement,
-  type CreateStockTransfer
+  type CreateStockTransfer, type ResolveDeliveryDiscrepancyInput
 } from "@shared/schema";
 import { db } from "./db";
 import { eq, ne, lt, lte, gte, and, or, isNull, isNotNull, max, sql, desc, inArray, not } from "drizzle-orm";
@@ -231,11 +231,12 @@ export interface IStorage {
 
   // Deliveries
   getDelivery(id: string): Promise<Delivery | undefined>;
-  getDeliveriesByProject(projectId: string): Promise<(Delivery & { items: DeliveryItem[], attachment?: Document | null, evidenceAttachment?: Document | null, linkedRequestId?: string | null, linkedRequestNumber?: string | null, supplierName?: string | null, supplierLogo?: string | null, cancelledByName?: string | null, purchaseOrderNumber?: string | null })[]>;
+  getDeliveriesByProject(projectId: string): Promise<(Delivery & { items: DeliveryItem[], attachment?: Document | null, evidenceAttachment?: Document | null, resolutionAttachment?: Document | null, linkedRequestId?: string | null, linkedRequestNumber?: string | null, supplierName?: string | null, supplierLogo?: string | null, cancelledByName?: string | null, discrepancyResolvedByName?: string | null, purchaseOrderNumber?: string | null })[]>;
   getDeliveryItems(deliveryId: string): Promise<DeliveryItem[]>;
   createDeliveryWithItems(delivery: InsertDelivery, items: Omit<InsertDeliveryItem, "deliveryId">[]): Promise<Delivery & { items: DeliveryItem[] }>;
   updateDeliveryWithItems(id: string, delivery: UpdateDelivery, items: (Omit<InsertDeliveryItem, "deliveryId"> & { id?: string })[], performedBy?: string | null): Promise<Delivery & { items: DeliveryItem[] }>;
   cancelDelivery(id: string, userId: string, reason: string): Promise<{ delivery: Delivery; purchaseOrderId: string | null; purchaseOrderStatus: string | null }>;
+  resolveDeliveryDiscrepancy(id: string, userId: string, input: ResolveDeliveryDiscrepancyInput): Promise<Delivery>;
   deleteDelivery(id: string): Promise<void>;
   deleteDeliveryItem(id: string): Promise<void>;
 
@@ -1766,27 +1767,34 @@ export class DatabaseStorage implements IStorage {
     return delivery || undefined;
   }
 
-  async getDeliveriesByProject(projectId: string): Promise<(Delivery & { items: DeliveryItem[], attachment?: Document | null, evidenceAttachment?: Document | null, linkedRequestId?: string | null, linkedRequestNumber?: string | null, supplierName?: string | null, supplierLogo?: string | null, cancelledByName?: string | null, purchaseOrderNumber?: string | null })[]> {
+  async getDeliveriesByProject(projectId: string): Promise<(Delivery & { items: DeliveryItem[], attachment?: Document | null, evidenceAttachment?: Document | null, resolutionAttachment?: Document | null, linkedRequestId?: string | null, linkedRequestNumber?: string | null, supplierName?: string | null, supplierLogo?: string | null, cancelledByName?: string | null, discrepancyResolvedByName?: string | null, purchaseOrderNumber?: string | null })[]> {
     const cancelledByUser = alias(users, "cancelled_by_user");
+    const resolvedByUser = alias(users, "discrepancy_resolved_by_user");
     const evidenceDoc = alias(documents, "discrepancy_evidence_doc");
+    const resolutionDoc = alias(documents, "discrepancy_resolution_doc");
     const results = await db
       .select({
         delivery: deliveries,
         attachment: documents,
         evidenceAttachment: evidenceDoc,
+        resolutionAttachment: resolutionDoc,
         requestId: requestRevisions.requestId,
         requestNumber: requests.requestNumber,
         supplierName: suppliers.supplierName,
         supplierLogo: suppliers.logoUrl,
         cancelledByFullName: cancelledByUser.fullName,
         cancelledByUsername: cancelledByUser.username,
+        resolvedByFullName: resolvedByUser.fullName,
+        resolvedByUsername: resolvedByUser.username,
         purchaseOrderNumber: purchaseOrders.poNumber,
       })
       .from(deliveries)
       .leftJoin(documents, eq(deliveries.deliveryNoteId, documents.id))
       .leftJoin(evidenceDoc, eq(deliveries.discrepancyEvidenceId, evidenceDoc.id))
+      .leftJoin(resolutionDoc, eq(deliveries.discrepancyResolutionDocId, resolutionDoc.id))
       .leftJoin(suppliers, eq(deliveries.supplierId, suppliers.id))
       .leftJoin(cancelledByUser, eq(deliveries.cancelledBy, cancelledByUser.id))
+      .leftJoin(resolvedByUser, eq(deliveries.discrepancyResolvedBy, resolvedByUser.id))
       .leftJoin(purchaseOrders, eq(deliveries.purchaseOrderId, purchaseOrders.id))
       .leftJoin(requestDeliveries, eq(deliveries.id, requestDeliveries.deliveryId))
       .leftJoin(requestRevisions, eq(requestDeliveries.revisionId, requestRevisions.id))
@@ -1802,7 +1810,7 @@ export class DatabaseStorage implements IStorage {
 
     // Use a Map to handle the join results which might have duplicates if a delivery is linked to multiple revisions
     // (though our logic should prevent multiple requests, a single request might have multiple revisions)
-    const deliveryMap = new Map<string, Delivery & { items: DeliveryItem[], attachment?: Document | null, evidenceAttachment?: Document | null, linkedRequestId?: string | null, linkedRequestNumber?: string | null, supplierName?: string | null, supplierLogo?: string | null, cancelledByName?: string | null, purchaseOrderNumber?: string | null }>();
+    const deliveryMap = new Map<string, Delivery & { items: DeliveryItem[], attachment?: Document | null, evidenceAttachment?: Document | null, resolutionAttachment?: Document | null, linkedRequestId?: string | null, linkedRequestNumber?: string | null, supplierName?: string | null, supplierLogo?: string | null, cancelledByName?: string | null, discrepancyResolvedByName?: string | null, purchaseOrderNumber?: string | null }>();
 
     results.forEach(r => {
       const existing = deliveryMap.get(r.delivery.id);
@@ -1811,11 +1819,13 @@ export class DatabaseStorage implements IStorage {
           ...r.delivery,
           attachment: r.attachment,
           evidenceAttachment: r.evidenceAttachment,
+          resolutionAttachment: r.resolutionAttachment,
           linkedRequestId: r.requestId,
           linkedRequestNumber: r.requestNumber,
           supplierName: r.supplierName,
           supplierLogo: r.supplierLogo,
           cancelledByName: r.cancelledByFullName || r.cancelledByUsername || null,
+          discrepancyResolvedByName: r.resolvedByFullName || r.resolvedByUsername || null,
           purchaseOrderNumber: r.purchaseOrderNumber ?? null,
           items: allItems.filter(item => item.deliveryId === r.delivery.id)
         });
@@ -2434,6 +2444,15 @@ export class DatabaseStorage implements IStorage {
           supplierId: finalSupplierId,
           hasDiscrepancy: nextHasDiscrepancy,
           discrepancyStatus: nextDiscrepancyStatus,
+          ...(!nextHasDiscrepancy
+            ? {
+                discrepancyResolutionAction: null,
+                discrepancyResolutionNotes: null,
+                discrepancyResolutionDocId: null,
+                discrepancyResolvedBy: null,
+                discrepancyResolvedAt: null,
+              }
+            : {}),
         })
         .where(eq(deliveries.id, id))
         .returning();
@@ -2631,6 +2650,52 @@ export class DatabaseStorage implements IStorage {
         purchaseOrderId: delivery.purchaseOrderId ?? null,
         purchaseOrderStatus: nextPoStatus,
       };
+    });
+  }
+
+  // Closes an open warehouse receipt discrepancy with an explicit settlement action,
+  // written notes, and optional supporting document (credit note, correspondence, etc.).
+  async resolveDeliveryDiscrepancy(
+    id: string,
+    userId: string,
+    input: ResolveDeliveryDiscrepancyInput
+  ): Promise<Delivery> {
+    const trimmedNotes = input.resolutionNotes.trim();
+    if (!trimmedNotes) {
+      throw new Error("ملاحظات معالجة وإغلاق الفرق مطلوبة.");
+    }
+
+    return await db.transaction(async (tx) => {
+      const [delivery] = await tx
+        .select()
+        .from(deliveries)
+        .where(eq(deliveries.id, id))
+        .for("update");
+      if (!delivery) throw new Error("التوريد غير موجود");
+      if (delivery.status === "cancelled") {
+        throw new Error("لا يمكن إغلاق فرق استلام على توريد ملغي.");
+      }
+      if (!delivery.hasDiscrepancy) {
+        throw new Error("لا يمكن إغلاق فرق لأن هذا التوريد لا يحتوي على فروقات استلام.");
+      }
+      if (delivery.discrepancyStatus === "resolved") {
+        throw new Error("لا يمكن إغلاق فرق الاستلام لأنه مغلق بالفعل.");
+      }
+
+      const [updated] = await tx
+        .update(deliveries)
+        .set({
+          discrepancyStatus: "resolved",
+          discrepancyResolutionAction: input.resolutionAction,
+          discrepancyResolutionNotes: trimmedNotes,
+          discrepancyResolutionDocId: input.resolutionDocId ?? null,
+          discrepancyResolvedBy: userId,
+          discrepancyResolvedAt: new Date(),
+        })
+        .where(eq(deliveries.id, id))
+        .returning();
+
+      return updated;
     });
   }
 
@@ -6155,21 +6220,28 @@ export class DatabaseStorage implements IStorage {
     // Receipts recorded against this order, newest first, each with the supplier's
     // delivery note document when one was attached.
     const cancelledByUser = alias(users, "po_receipt_cancelled_by");
+    const resolvedByUser = alias(users, "po_receipt_resolved_by");
     const evidenceDoc = alias(documents, "po_receipt_evidence_doc");
+    const resolutionDoc = alias(documents, "po_receipt_resolution_doc");
     const receipts = await db
       .select({
         delivery: deliveries,
         warehouseName: warehouses.name,
         noteDocument: documents,
         evidenceDocument: evidenceDoc,
+        resolutionDocument: resolutionDoc,
         cancelledByFullName: cancelledByUser.fullName,
         cancelledByUsername: cancelledByUser.username,
+        resolvedByFullName: resolvedByUser.fullName,
+        resolvedByUsername: resolvedByUser.username,
       })
       .from(deliveries)
       .leftJoin(warehouses, eq(deliveries.warehouseId, warehouses.id))
       .leftJoin(documents, eq(deliveries.deliveryNoteId, documents.id))
       .leftJoin(evidenceDoc, eq(deliveries.discrepancyEvidenceId, evidenceDoc.id))
+      .leftJoin(resolutionDoc, eq(deliveries.discrepancyResolutionDocId, resolutionDoc.id))
       .leftJoin(cancelledByUser, eq(deliveries.cancelledBy, cancelledByUser.id))
+      .leftJoin(resolvedByUser, eq(deliveries.discrepancyResolvedBy, resolvedByUser.id))
       .where(eq(deliveries.purchaseOrderId, id))
       .orderBy(desc(deliveries.arrivalDate));
 
@@ -6262,6 +6334,7 @@ export class DatabaseStorage implements IStorage {
         ...r.delivery,
         warehouseName: r.warehouseName,
         cancelledByName: r.cancelledByFullName || r.cancelledByUsername || null,
+        discrepancyResolvedByName: r.resolvedByFullName || r.resolvedByUsername || null,
         noteDocument: r.noteDocument
           ? {
               id: r.noteDocument.id,
@@ -6278,6 +6351,15 @@ export class DatabaseStorage implements IStorage {
               fileName: r.evidenceDocument.fileName,
               fileUrl: r.evidenceDocument.fileUrl,
               type: r.evidenceDocument.type,
+            }
+          : null,
+        resolutionDocument: r.resolutionDocument
+          ? {
+              id: r.resolutionDocument.id,
+              name: r.resolutionDocument.name,
+              fileName: r.resolutionDocument.fileName,
+              fileUrl: r.resolutionDocument.fileUrl,
+              type: r.resolutionDocument.type,
             }
           : null,
         items: receiptLines.filter((l) => l.deliveryId === r.delivery.id),

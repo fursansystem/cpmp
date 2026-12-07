@@ -128,6 +128,12 @@
     "overage": "Overage vs DN",
     "wrong_item": "Wrong item"
   },
+  "discrepancy_resolution_action": {
+    "replaced_shipment": "Replaced by follow-up shipment",
+    "credit_note": "Supplier credit note / adjusted invoice",
+    "accepted_adjustment": "Accepted via settlement / PO adjustment",
+    "supplier_return": "Returned overage / damaged goods to supplier"
+  },
   "manual_movement": {
     "adjustment_in": "Stocktake adjustment — increase",
     "adjustment_out": "Stocktake adjustment — decrease",

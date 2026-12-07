@@ -119,6 +119,25 @@ export interface PaymentsProjectSummary {
   openFinesCount: number;
 }
 
+export interface OpenDeliveryDiscrepancy {
+  deliveryId: string;
+  projectId: string;
+  shipmentNumber: string;
+  purchaseOrderId: string | null;
+  poNumber: string | null;
+  supplierName: string;
+  arrivalDate: string;
+  items: {
+    materialName: string;
+    unit: string;
+    dnQuantity: number;
+    arrivalQuantity: number;
+    variance: number;
+    discrepancyType: string | null;
+    discrepancyNotes: string | null;
+  }[];
+}
+
 // Where a purchase order stands against what has been invoiced and paid on it.
 //   invoiced  invoices listed on live bill requests that point at the PO
 //   ordered   payment orders raised against the PO (advances included), not counting cancelled/rejected ones
@@ -149,6 +168,9 @@ export interface PoSummary {
   linked: boolean;
   noActivity: boolean;
   goodsNotInvoiced: number; // received but not invoiced yet (goods received / invoice not received)
+  // Advisory 3-way match warning: open warehouse receipt discrepancies on this PO (never blocks payment)
+  openDiscrepancyCount?: number;
+  openDiscrepancies?: OpenDeliveryDiscrepancy[];
 }
 
 // A project's contract against what is committed and paid out of it
