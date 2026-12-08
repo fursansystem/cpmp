@@ -5,6 +5,13 @@ import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 import { LANGUAGES, enumMap } from "./i18n";
 import type { DocumentMetadata } from "./document-metadata";
+import {
+  ALL_TASK_STATUS_VALUES,
+  CRITICAL_PATH_IMPACTS,
+  TASK_PRIORITIES,
+  TASK_TYPES,
+  TASK_VISIBILITIES,
+} from "./my-space";
 
 export const organizations = pgTable("organizations", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
@@ -66,17 +73,31 @@ export const teamMembers = pgTable("team_members", {
 
 export const tasks = pgTable("tasks", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
-  projectId: varchar("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+  projectId: varchar("project_id").references(() => projects.id, { onDelete: "cascade" }),
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }),
   title: text("title").notNull(),
   description: text("description"),
   type: text("type").notNull().default("general"),
   assignedTo: varchar("assigned_to").references(() => teamMembers.id, { onDelete: "set null" }),
-  priority: text("priority").notNull(),
-  status: text("status").notNull(),
+  assigneeUserId: varchar("assignee_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdBy: varchar("created_by").references(() => users.id, { onDelete: "set null" }),
+  priority: text("priority").notNull().default("medium"),
+  criticalPathImpact: varchar("critical_path_impact", { length: 16 }).notNull().default("none"),
+  status: text("status").notNull().default("not_started"),
+  visibility: text("visibility").notNull().default("org_project"),
   dueDate: date("due_date"),
+  completedAt: timestamp("completed_at"),
+  completedBy: varchar("completed_by").references(() => users.id, { onDelete: "set null" }),
+  estimatedHours: decimal("estimated_hours", { precision: 6, scale: 2 }),
+  progressPercent: integer("progress_percent").notNull().default(0),
+  workLocationId: varchar("work_location_id").references(() => workLocations.id, { onDelete: "set null" }),
+  discipline: text("discipline"),
+  blockedReason: text("blocked_reason"),
   // Set when the task mirrors a step of another section (permit_step: a step of a permit transaction)
   sourceType: text("source_type"),
   sourceId: varchar("source_id"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
 export const documents = pgTable("documents", {
@@ -1271,9 +1292,13 @@ export type RespondToProjectInvitation = z.infer<typeof respondToProjectInvitati
 export type AcceptOrganizationInvitation = z.infer<typeof acceptOrganizationInvitationSchema>;
 
 export const insertTaskSchema = createInsertSchema(tasks).extend({
-  priority: z.enum(["low", "medium", "high", "urgent"]),
-  status: z.enum(["todo", "in-progress", "completed"]),
-  type: z.enum(["general", "inspection_request", "permission_request", "approval_request", "permit_step"]),
+  projectId: z.string().nullable().optional(),
+  organizationId: z.string().nullable().optional(),
+  priority: z.enum(TASK_PRIORITIES),
+  criticalPathImpact: z.enum(CRITICAL_PATH_IMPACTS).optional(),
+  status: z.enum(ALL_TASK_STATUS_VALUES),
+  type: z.enum(TASK_TYPES),
+  visibility: z.enum(TASK_VISIBILITIES).optional(),
   id: z.string().optional(),
 });
 
@@ -3705,5 +3730,129 @@ export type AuditEvent = typeof auditEvents.$inferSelect;
 export type InsertAuditEvent = typeof auditEvents.$inferInsert;
 export type AuditEntityLink = typeof auditEntityLinks.$inferSelect;
 export type InsertAuditEntityLink = typeof auditEntityLinks.$inferInsert;
+
+// ==================== MY SPACE (PHASE 1 — STAGE 1) ====================
+
+// 1. Planner Buckets (per user)
+export const workBuckets = pgTable(
+  "work_buckets",
+  {
+    id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+    userId: varchar("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    systemKey: varchar("system_key", { length: 40 }),
+    nameAr: text("name_ar").notNull(),
+    nameEn: text("name_en").notNull(),
+    color: varchar("color", { length: 24 }).notNull().default("blue"),
+    sortOrder: integer("sort_order").notNull().default(0),
+    archived: boolean("archived").notNull().default(false),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    userIdx: index("work_buckets_user_idx").on(table.userId, table.sortOrder),
+  })
+);
+
+// 2. Personal customization overlay on any platform record without duplicating it
+export const workItemOverlays = pgTable(
+  "work_item_overlays",
+  {
+    id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+    userId: varchar("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    entityType: varchar("entity_type", { length: 50 }).notNull(),
+    entityId: varchar("entity_id", { length: 128 }).notNull(),
+    bucketId: varchar("bucket_id").references(() => workBuckets.id, { onDelete: "set null" }),
+    bucketPinned: boolean("bucket_pinned").notNull().default(false),
+    pinnedToday: boolean("pinned_today").notNull().default(false),
+    pinnedTodayDate: date("pinned_today_date"),
+    personalPriority: varchar("personal_priority", { length: 16 }),
+    personalNote: text("personal_note"),
+    snoozedUntil: timestamp("snoozed_until"),
+    sortOrder: integer("sort_order").notNull().default(0),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    userEntityUq: uniqueIndex("work_item_overlays_user_entity_uq").on(
+      table.userId,
+      table.entityType,
+      table.entityId
+    ),
+    userPinnedIdx: index("work_item_overlays_user_pinned_idx").on(table.userId, table.pinnedToday),
+  })
+);
+
+// 3. Supervised Execution Delegations & Technical Reviewer Assignments (same organization, accountable retained)
+export const workDelegations = pgTable(
+  "work_delegations",
+  {
+    id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+    projectId: varchar("project_id").references(() => projects.id, { onDelete: "cascade" }),
+    organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }),
+    entityType: varchar("entity_type", { length: 50 }).notNull(),
+    entityId: varchar("entity_id", { length: 128 }).notNull(),
+    entityRef: text("entity_ref"),
+    workflowStage: varchar("workflow_stage", { length: 64 }),
+    mode: varchar("mode", { length: 24 }).notNull(), // delegate_execution | assign_reviewer
+    accountableUserId: varchar("accountable_user_id").notNull().references(() => users.id),
+    delegateUserId: varchar("delegate_user_id").notNull().references(() => users.id),
+    status: varchar("status", { length: 24 }).notNull().default("active"), // active | review_submitted | completed | recalled
+    instructions: text("instructions"),
+    responseNote: text("response_note"),
+    reviewVerdict: varchar("review_verdict", { length: 24 }), // verified | changes_needed
+    dueDate: timestamp("due_date"),
+    completedAt: timestamp("completed_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    entityStatusIdx: index("work_delegations_entity_status_idx").on(
+      table.entityType,
+      table.entityId,
+      table.status
+    ),
+    delegateStatusIdx: index("work_delegations_delegate_status_idx").on(
+      table.delegateUserId,
+      table.status
+    ),
+    accountableStatusIdx: index("work_delegations_accountable_status_idx").on(
+      table.accountableUserId,
+      table.status
+    ),
+  })
+);
+
+// 4. Cryptographic Approval & SHA-256 Signature Attestations
+export const approvalAttestations = pgTable(
+  "approval_attestations",
+  {
+    id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+    projectId: varchar("project_id").references(() => projects.id, { onDelete: "cascade" }),
+    entityType: varchar("entity_type", { length: 50 }).notNull(),
+    entityId: varchar("entity_id", { length: 128 }).notNull(),
+    workflowStage: varchar("workflow_stage", { length: 64 }),
+    attestationMode: varchar("attestation_mode", { length: 36 }).notNull(), // digital_signature | delegated_matrix_authority | acting_on_behalf_of | standard
+    signatoryUserId: varchar("signatory_user_id").notNull().references(() => users.id),
+    accountablePrincipalUserId: varchar("accountable_principal_user_id").references(() => users.id),
+    delegationId: varchar("delegation_id").references(() => workDelegations.id, { onDelete: "set null" }),
+    signatureSnapshotUrl: text("signature_snapshot_url"),
+    payloadSha256: varchar("payload_sha256", { length: 64 }).notNull(),
+    signedAt: timestamp("signed_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    entitySignedIdx: index("approval_attestations_entity_signed_idx").on(
+      table.entityType,
+      table.entityId,
+      table.signedAt
+    ),
+  })
+);
+
+export type WorkBucket = typeof workBuckets.$inferSelect;
+export type InsertWorkBucket = typeof workBuckets.$inferInsert;
+export type WorkItemOverlay = typeof workItemOverlays.$inferSelect;
+export type InsertWorkItemOverlay = typeof workItemOverlays.$inferInsert;
+export type WorkDelegation = typeof workDelegations.$inferSelect;
+export type InsertWorkDelegation = typeof workDelegations.$inferInsert;
+export type ApprovalAttestation = typeof approvalAttestations.$inferSelect;
+export type InsertApprovalAttestation = typeof approvalAttestations.$inferInsert;
 
 

@@ -794,10 +794,12 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createTask(insertTask: InsertTask): Promise<Task> {
-    // Verify project exists
-    const projectExists = await this.getProject(insertTask.projectId);
-    if (!projectExists) {
-      throw new Error("Project not found");
+    // Verify project exists only when projectId is provided (nullable for personal tasks)
+    if (insertTask.projectId) {
+      const projectExists = await this.getProject(insertTask.projectId);
+      if (!projectExists) {
+        throw new Error("Project not found");
+      }
     }
 
     // Verify assignee exists if provided
@@ -808,9 +810,15 @@ export class DatabaseStorage implements IStorage {
       }
     }
 
+    const now = new Date();
+    const isCompleted = insertTask.status === "completed";
     const [task] = await db
       .insert(tasks)
-      .values(insertTask)
+      .values({
+        ...insertTask,
+        completedAt: isCompleted ? (insertTask.completedAt ?? now) : insertTask.completedAt,
+        updatedAt: now,
+      })
       .returning();
     return task;
   }
@@ -822,7 +830,7 @@ export class DatabaseStorage implements IStorage {
       throw new Error("Task not found");
     }
 
-    // If updating projectId, verify new project exists
+    // If updating projectId to a non-null ID, verify new project exists
     if (updateData.projectId) {
       const projectExists = await this.getProject(updateData.projectId);
       if (!projectExists) {
@@ -838,9 +846,22 @@ export class DatabaseStorage implements IStorage {
       }
     }
 
+    const now = new Date();
+    const patch: Record<string, unknown> = {
+      ...updateData,
+      updatedAt: now,
+    };
+    if (updateData.status === "completed" && existingTask.status !== "completed") {
+      patch.completedAt = updateData.completedAt ?? now;
+      patch.progressPercent = 100;
+    } else if (updateData.status && updateData.status !== "completed" && existingTask.status === "completed") {
+      patch.completedAt = null;
+      patch.completedBy = null;
+    }
+
     const [task] = await db
       .update(tasks)
-      .set(updateData)
+      .set(patch as UpdateTask)
       .where(eq(tasks.id, id))
       .returning();
     return task;

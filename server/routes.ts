@@ -84,6 +84,8 @@ import { registerPaymentsRoutes } from "./payments-routes";
 import { registerPermitsRoutes } from "./permits-routes";
 import { registerHandoverRoutes } from "./handover-routes";
 import { registerHomeRoutes } from "./home-routes";
+import { registerMySpaceRoutes } from "./my-space-routes";
+import { MySpacePermissions } from "@shared/permissions";
 import { permitsService } from "./permits-service";
 import { registerWebhookRoutes } from "./webhook-routes";
 import { webhookService } from "./webhook-service";
@@ -606,6 +608,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
   permitsService.start();
   // The home page's summary: health, requests, payments and permits, counted here rather than in the browser
   registerHomeRoutes(app, { getCurrentUserWithOrg, handleError });
+  // My Space (Phase 1 — Stage 1): My Day, Workspace (List/Kanban/Buckets), and SHA-256 Approvals Desk
+  registerMySpaceRoutes(app, { getCurrentUserWithOrg, handleError });
 
   // Outgoing webhooks (ERP integration): endpoint management, and the worker that retries deliveries
   registerWebhookRoutes(app, { getCurrentUserWithOrg, handleError });
@@ -1989,14 +1993,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Tasks API
+  // Tasks API (secured with authentication, personal task privacy, and intra-organization isolation)
   app.get("/api/tasks", async (req, res) => {
     try {
+      const currentUser = await getCurrentUserWithOrg(req);
+      if (!currentUser) {
+        return res.status(401).json({ error: "Authentication required" });
+      }
       const { projectId } = req.query;
-      const tasks = projectId
+      const rawTasks = projectId
         ? await storage.getTasksByProject(projectId as string)
         : await storage.getAllTasks();
-      res.json(tasks);
+      const visibleTasks = rawTasks.filter((t) =>
+        MySpacePermissions.canViewTask(currentUser.user, t, currentUser.orgId)
+      );
+      res.json(visibleTasks);
     } catch (error) {
       handleError(res, error);
     }
@@ -2004,9 +2015,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.get("/api/tasks/:id", async (req, res) => {
     try {
+      const currentUser = await getCurrentUserWithOrg(req);
+      if (!currentUser) {
+        return res.status(401).json({ error: "Authentication required" });
+      }
       const task = await storage.getTask(req.params.id);
       if (!task) {
         return res.status(404).json({ error: "Task not found" });
+      }
+      if (!MySpacePermissions.canViewTask(currentUser.user, task, currentUser.orgId)) {
+        return res.status(403).json({ error: "Access denied" });
       }
       res.json(task);
     } catch (error) {
@@ -2016,15 +2034,44 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.post("/api/tasks", async (req, res) => {
     try {
-      const validatedData = insertTaskSchema.parse(req.body);
+      const currentUser = await getCurrentUserWithOrg(req);
+      if (!currentUser) {
+        return res.status(401).json({ error: "Authentication required" });
+      }
+      const isPersonal =
+        req.body?.type === "personal" || req.body?.visibility === "private" || !req.body?.projectId;
+      const validatedData = insertTaskSchema.parse({
+        ...req.body,
+        createdBy: currentUser.user.id,
+        organizationId: isPersonal ? null : req.body?.organizationId ?? currentUser.orgId,
+        visibility: isPersonal ? "private" : req.body?.visibility ?? "org_project",
+      });
+      if (validatedData.assignedTo) {
+        const member = await storage.getTeamMember(validatedData.assignedTo);
+        if (
+          !member ||
+          !MySpacePermissions.canAssignTaskToMember(
+            currentUser.user,
+            member.organizationId,
+            currentUser.orgId
+          )
+        ) {
+          return res.status(403).json({ error: "Tasks can only be assigned within your organization" });
+        }
+      }
       const task = await storage.createTask(validatedData);
 
-      // Create audit log for approval/special request tasks
-      if (validatedData.type === "approval_request" || validatedData.type === "inspection_request" || validatedData.type === "permission_request") {
+      // Create activity log only for project-bound approval/special request tasks
+      if (
+        validatedData.projectId &&
+        (validatedData.type === "approval_request" ||
+          validatedData.type === "inspection_request" ||
+          validatedData.type === "permission_request")
+      ) {
         const typeLabel = {
           approval_request: "Approval Request",
           inspection_request: "Inspection Request",
-          permission_request: "Permission to Work Request"
+          permission_request: "Permission to Work Request",
         }[validatedData.type] || "Request";
 
         const taskActivity = await storage.createActivity({
@@ -2045,12 +2092,26 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.patch("/api/tasks/:id", async (req, res) => {
     try {
+      const currentUser = await getCurrentUserWithOrg(req);
+      if (!currentUser) {
+        return res.status(401).json({ error: "Authentication required" });
+      }
       const existingTask = await storage.getTask(req.params.id);
+      if (!existingTask) {
+        return res.status(404).json({ error: "Task not found" });
+      }
+      if (!MySpacePermissions.canMutateTask(currentUser.user, existingTask, currentUser.orgId)) {
+        return res.status(403).json({ error: "Access denied" });
+      }
       const validatedData = updateTaskSchema.parse(req.body);
       const task = await storage.updateTask(req.params.id, validatedData);
 
-      // Create audit log if status changed
-      if (existingTask && validatedData.status && existingTask.status !== validatedData.status) {
+      // Create project activity log if status changed on a project-bound task
+      if (
+        task.projectId &&
+        validatedData.status &&
+        existingTask.status !== validatedData.status
+      ) {
         const statusActivity = await storage.createActivity({
           projectId: task.projectId,
           type: "status_changed",
@@ -2062,7 +2123,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       // A task mirroring a licence/transaction step moves the step with it
       if (task.sourceType === "permit_step") {
-        await permitsService.applyTaskStatus(task, (req.user as User | undefined)?.id ?? null);
+        await permitsService.applyTaskStatus(task, currentUser.user.id);
       }
 
       res.json(task);
@@ -2073,6 +2134,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.delete("/api/tasks/:id", async (req, res) => {
     try {
+      const currentUser = await getCurrentUserWithOrg(req);
+      if (!currentUser) {
+        return res.status(401).json({ error: "Authentication required" });
+      }
+      const existingTask = await storage.getTask(req.params.id);
+      if (!existingTask) {
+        return res.status(404).json({ error: "Task not found" });
+      }
+      if (!MySpacePermissions.canMutateTask(currentUser.user, existingTask, currentUser.orgId)) {
+        return res.status(403).json({ error: "Access denied" });
+      }
       await storage.deleteTask(req.params.id);
       res.status(204).send();
     } catch (error) {

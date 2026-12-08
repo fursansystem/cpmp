@@ -19,7 +19,7 @@ const Projects = lazy(() => import("@/pages/projects"));
 const ProjectDetail = lazy(() => import("@/pages/project-detail"));
 const ProjectStorage = lazy(() => import("@/pages/ProjectStorage"));
 const ProjectRequests = lazy(() => import("@/pages/project-requests"));
-const Tasks = lazy(() => import("@/pages/tasks"));
+const MySpace = lazy(() => import("@/pages/MySpace"));
 const Organizations = lazy(() => import("@/pages/organizations"));
 const Team = lazy(() => import("@/pages/team"));
 const Budget = lazy(() => import("@/pages/budget"));
@@ -136,7 +136,8 @@ function ProtectedRoutes() {
       <Route path="/handover" component={UnitHandover} />
       <Route path="/services" component={Services} />
       <Route path="/reports" component={Reports} />
-      <Route path="/tasks" component={Tasks} />
+      <Route path="/my-space" component={MySpace} />
+      <Route path="/tasks" component={MySpace} />
       <Route path="/organizations" component={Organizations} />
       <Route path="/invitations" component={Invitations} />
       <Route path="/team" component={Team} />

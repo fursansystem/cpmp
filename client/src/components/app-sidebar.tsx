@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/sidebar";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation } from "wouter";
 import { useAuth } from "@/lib/auth";
@@ -27,6 +28,11 @@ const menuItems = [
     key: "home",
     url: "/",
     icon: Home,
+  },
+  {
+    key: "my_space",
+    url: "/my-space",
+    icon: CheckSquare,
   },
   {
     key: "projects",
@@ -47,11 +53,6 @@ const menuItems = [
     key: "handover",
     url: "/handover",
     icon: KeyRound,
-  },
-  {
-    key: "activity",
-    url: "/tasks",
-    icon: CheckSquare,
   },
   {
     key: "organizations",
@@ -108,10 +109,17 @@ export function AppSidebar() {
     if (item.key === "budget" && user?.organizationSectorType === "Consultant") {
       return false;
     }
-    if (["activity", "budget", "audit_log"].includes(item.key)) {
+    if (["budget", "audit_log"].includes(item.key)) {
       return isSuperAdmin;
     }
     return true;
+  });
+
+  const { data: mySpaceBadge } = useQuery<{ urgentCount: number; pendingApprovals: number }>({
+    queryKey: ["/api/my-space/badge-count"],
+    enabled: !!user,
+    staleTime: 60 * 1000,
+    meta: { persist: false },
   });
 
   return (
@@ -131,12 +139,28 @@ export function AppSidebar() {
             <SidebarMenu>
               {filteredMenuItems.map((item) => {
                 const label = t(item.key as any);
+                const isActive =
+                  item.key === "my_space"
+                    ? location === "/my-space" || location === "/tasks"
+                    : location === item.url;
+                const badgeCount =
+                  item.key === "my_space" ? (mySpaceBadge?.urgentCount ?? 0) : 0;
                 return (
                   <SidebarMenuItem key={item.key}>
-                    <SidebarMenuButton asChild tooltip={label} isActive={location === item.url} className={cn("text-slate-600 dark:text-slate-400 hover:text-primary hover:bg-primary/5 data-[active=true]:bg-primary/10 data-[active=true]:text-primary font-black rounded-xl transition-all h-11 group", RAIL_BUTTON)}>
+                    <SidebarMenuButton asChild tooltip={label} isActive={isActive} className={cn("text-slate-600 dark:text-slate-400 hover:text-primary hover:bg-primary/5 data-[active=true]:bg-primary/10 data-[active=true]:text-primary font-black rounded-xl transition-all h-11 group", RAIL_BUTTON)}>
                       <Link href={item.url} data-testid={`link-${item.key}`}>
                         <item.icon className="w-4 h-4 transition-transform group-hover:scale-110" />
-                        <span className={cn("text-xs uppercase tracking-[0.15em]", RAIL_HIDDEN)}>{label}</span>
+                        <span className={cn("text-xs ltr:uppercase ltr:tracking-[0.15em]", RAIL_HIDDEN)}>{label}</span>
+                        {badgeCount > 0 && (
+                          <span
+                            className={cn(
+                              "ms-auto rounded-full bg-primary text-primary-foreground px-1.5 py-0.5 text-[10px] font-black tabular-nums leading-none",
+                              RAIL_HIDDEN
+                            )}
+                          >
+                            {badgeCount > 99 ? "99+" : badgeCount}
+                          </span>
+                        )}
                       </Link>
                     </SidebarMenuButton>
                   </SidebarMenuItem>

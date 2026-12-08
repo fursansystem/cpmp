@@ -251,5 +251,20 @@
     "client_confirmed": "موافقة العميل",
     "transferred": "تم النقل",
     "skipped": "لا ينطبق"
+  },
+  "unified_work_status": {
+    "backlog": "قائمة الانتظار",
+    "not_started": "لم يبدأ",
+    "in_progress": "قيد التنفيذ",
+    "waiting_review": "بانتظار المراجعة",
+    "waiting_approval": "بانتظار الاعتماد",
+    "blocked": "متوقف / معاد",
+    "completed": "مكتمل"
+  },
+  "attestation_mode": {
+    "digital_signature": "اعتماد بالتوقيع الرقمي الموثّق",
+    "delegated_matrix_authority": "اعتماد بصلاحية مصفوفة المشروع",
+    "acting_on_behalf_of": "اعتماد بالإنابة عن المفوِّض",
+    "standard": "اعتماد قياسي"
   }
 }

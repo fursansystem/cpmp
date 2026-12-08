@@ -561,3 +561,134 @@ export const HandoverPermissions = {
     return isCustomerServicePosition(positions);
   },
 };
+
+// My Space (مساحتي — Phase 1 Stage 1)
+//
+// Enforces:
+// 1. Personal task isolation: type === 'personal' or visibility === 'private' is visible ONLY to its creator (zero admin override).
+// 2. Strict intra-organization task isolation: project tasks in `tasks` are visible and assignable ONLY within the creator's organization.
+// 3. Mandatory saved signature (`users.signature`) before executing any approval decision from Approvals.
+// 4. Supervised delegation: `assign_reviewer` allowed for any authorized approver within the same org;
+//    `delegate_execution` restricted to Project Managers & Org/Developer/Super Admins within the same org, with zero sub-delegation.
+// 5. Separation of Duties (`SoD`): preparer / submitter / requester cannot approve or receive execution delegation on their own commercial/financial record.
+// 6. Commercial data masking: Consultants (`organizationSectorType === 'Consultant'`) never see financial amounts.
+export interface PermissionTaskRecord {
+  id: string;
+  type?: string | null;
+  visibility?: string | null;
+  createdBy?: string | null;
+  organizationId?: string | null;
+  projectId?: string | null;
+}
+
+export interface SodCheckInput {
+  actorUserId: string;
+  preparerUserId?: string | null;
+  submitterUserId?: string | null;
+  requesterUserId?: string | null;
+}
+
+export const MySpacePermissions = {
+  isPersonalTask(task: Pick<PermissionTaskRecord, "type" | "visibility" | "projectId">): boolean {
+    return (
+      task.type === "personal" ||
+      task.visibility === "private" ||
+      (!task.projectId && task.type !== "permit_step")
+    );
+  },
+
+  canViewTask(user: PermissionUser, task: PermissionTaskRecord, userOrgId?: string | null): boolean {
+    // Personal tasks belong strictly to their creator — never visible to org_admin or super_admin
+    if (this.isPersonalTask(task)) {
+      return Boolean(task.createdBy && task.createdBy === user.id);
+    }
+    // Strict intra-organization isolation for project tasks
+    if (userOrgId) {
+      if (task.organizationId) {
+        return task.organizationId === userOrgId;
+      }
+      // Legacy unbackfilled row without organizationId: creator or super_admin only
+      return task.createdBy === user.id || user.role === "super_admin";
+    }
+    // Unlinked super_admin system account may inspect non-personal project tasks
+    return user.role === "super_admin";
+  },
+
+  canMutateTask(user: PermissionUser, task: PermissionTaskRecord, userOrgId?: string | null): boolean {
+    return this.canViewTask(user, task, userOrgId);
+  },
+
+  canAssignTaskToMember(
+    user: PermissionUser,
+    targetMemberOrgId?: string | null,
+    userOrgId?: string | null,
+  ): boolean {
+    if (!targetMemberOrgId) return false;
+    if (userOrgId) return targetMemberOrgId === userOrgId;
+    return user.role === "super_admin";
+  },
+
+  hasSavedSignature(signature?: string | null): boolean {
+    return Boolean(signature && signature.trim().length > 0);
+  },
+
+  canSeeCommercialValues(user: PermissionUser): boolean {
+    return user.organizationSectorType !== "Consultant";
+  },
+
+  canAssignReviewer(
+    user: PermissionUser,
+    targetOrgId: string | null | undefined,
+    userOrgId: string | null | undefined,
+    targetUserId: string,
+  ): boolean {
+    if (!targetUserId || targetUserId === user.id) return false;
+    if (!userOrgId || !targetOrgId) return false;
+    return targetOrgId === userOrgId;
+  },
+
+  canGrantExecutionDelegation(
+    user: PermissionUser,
+    isProjectManager: boolean,
+    isActingViaDelegation = false,
+  ): boolean {
+    // Zero sub-delegation: a delegate cannot re-delegate to a third party
+    if (isActingViaDelegation) return false;
+    return (
+      user.role === "super_admin" ||
+      user.role === "developer_admin" ||
+      user.role === "org_admin" ||
+      isProjectManager
+    );
+  },
+
+  canDelegateExecutionToTarget(
+    user: PermissionUser,
+    isProjectManager: boolean,
+    targetOrgId: string | null | undefined,
+    userOrgId: string | null | undefined,
+    targetUserId: string,
+    isActingViaDelegation = false,
+  ): boolean {
+    if (!this.canGrantExecutionDelegation(user, isProjectManager, isActingViaDelegation)) {
+      return false;
+    }
+    if (!targetUserId || targetUserId === user.id) return false;
+    if (!userOrgId || !targetOrgId) return false;
+    return targetOrgId === userOrgId;
+  },
+
+  checkSeparationOfDuties(input: SodCheckInput): { allowed: boolean; conflictRole: "preparer" | "submitter" | "requester" | null } {
+    const { actorUserId, preparerUserId, submitterUserId, requesterUserId } = input;
+    if (preparerUserId && preparerUserId === actorUserId) {
+      return { allowed: false, conflictRole: "preparer" };
+    }
+    if (submitterUserId && submitterUserId === actorUserId) {
+      return { allowed: false, conflictRole: "submitter" };
+    }
+    if (requesterUserId && requesterUserId === actorUserId) {
+      return { allowed: false, conflictRole: "requester" };
+    }
+    return { allowed: true, conflictRole: null };
+  },
+};

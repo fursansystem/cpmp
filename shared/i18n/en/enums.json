@@ -251,5 +251,20 @@
     "client_confirmed": "Client Confirmed",
     "transferred": "Transferred",
     "skipped": "Not Applicable"
+  },
+  "unified_work_status": {
+    "backlog": "Backlog",
+    "not_started": "Not Started",
+    "in_progress": "In Progress",
+    "waiting_review": "Waiting Review",
+    "waiting_approval": "Waiting Approval",
+    "blocked": "Blocked / Returned",
+    "completed": "Completed"
+  },
+  "attestation_mode": {
+    "digital_signature": "Verified Digital Signature",
+    "delegated_matrix_authority": "Project Workflow Matrix Authority",
+    "acting_on_behalf_of": "Acting on Behalf of Delegator",
+    "standard": "Standard Approval"
   }
 }

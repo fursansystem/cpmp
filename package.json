@@ -18,6 +18,7 @@
     "db:migrate-discrepancies": "tsx --env-file=.env migrate_delivery_discrepancies.ts",
     "db:migrate-discrepancies-l2": "tsx --env-file=.env migrate_delivery_discrepancies_l2.ts",
     "db:migrate-language": "tsx --env-file=.env migrate_language.ts",
+    "db:migrate-my-space": "tsx --env-file=.env migrate_my_space_stage1.ts",
     "test:webhooks": "tsx --env-file=.env scripts/test-webhooks.ts",
     "i18n:scan": "node scripts/i18n-scan.mjs",
     "i18n:check": "node scripts/i18n-scan.mjs --done"

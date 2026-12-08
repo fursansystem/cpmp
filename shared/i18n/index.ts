@@ -28,6 +28,8 @@ import arProgress from "./ar/progress.json";
 import enProgress from "./en/progress.json";
 import arHandover from "./ar/handover.json";
 import enHandover from "./en/handover.json";
+import arMyspace from "./ar/myspace.json";
+import enMyspace from "./en/myspace.json";
 
 export const LANGUAGES = ["ar", "en"] as const;
 export type Language = (typeof LANGUAGES)[number];
@@ -48,8 +50,8 @@ export const LOCALE_TAG: Record<Language, string> = {
 };
 
 export const resources = {
-  ar: { common: arCommon, enums: arEnums, payments: arPayments, permits: arPermits, procurement: arProcurement, settings: arSettings, projects: arProjects, nav: arNav, notifications: arNotifications, warehouse: arWarehouse, progress: arProgress, about: arAbout, home: arHome, handover: arHandover },
-  en: { common: enCommon, enums: enEnums, payments: enPayments, permits: enPermits, procurement: enProcurement, settings: enSettings, projects: enProjects, nav: enNav, notifications: enNotifications, warehouse: enWarehouse, progress: enProgress, about: enAbout, home: enHome, handover: enHandover },
+  ar: { common: arCommon, enums: arEnums, payments: arPayments, permits: arPermits, procurement: arProcurement, settings: arSettings, projects: arProjects, nav: arNav, notifications: arNotifications, warehouse: arWarehouse, progress: arProgress, about: arAbout, home: arHome, handover: arHandover, myspace: arMyspace },
+  en: { common: enCommon, enums: enEnums, payments: enPayments, permits: enPermits, procurement: enProcurement, settings: enSettings, projects: enProjects, nav: enNav, notifications: enNotifications, warehouse: enWarehouse, progress: enProgress, about: enAbout, home: enHome, handover: enHandover, myspace: enMyspace },
 } as const;
 
 export const defaultNS = "common";

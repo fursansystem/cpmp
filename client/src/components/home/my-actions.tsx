@@ -78,7 +78,7 @@ function Group<T>({ icon: Icon, title, source, rows, children }: { icon: LucideI
 }
 
 export function MyActions({ requests, payments, permits, className }: Props) {
-  const { t } = useTranslation(["home", "notifications", "enums"]);
+  const { t } = useTranslation(["home", "notifications", "enums", "nav"]);
   const todayIso = new Date().toISOString().slice(0, 10);
 
   const forms = requests.data?.items ?? [];
@@ -89,7 +89,25 @@ export function MyActions({ requests, payments, permits, className }: Props) {
   const nothing = settled && forms.length === 0 && inbox.length === 0 && tasks.length === 0;
 
   return (
-    <Panel id="actions" icon={Inbox} title={t("home:actions.title")} subtitle={t("home:actions.subtitle")} className={className}>
+    <Panel
+      id="actions"
+      icon={Inbox}
+      title={t("home:actions.title")}
+      subtitle={t("home:actions.subtitle")}
+      action={
+        <Link
+          href="/my-space"
+          className={cn(
+            "shrink-0 inline-flex items-center gap-1 rounded-lg border bg-muted/40 hover:bg-primary/10 hover:text-primary px-2.5 py-1 text-xs font-bold transition-colors",
+            FOCUS
+          )}
+        >
+          <span>{t("nav:my_space")}</span>
+          <ChevronLeft className="w-3.5 h-3.5 ltr:rotate-180" aria-hidden="true" />
+        </Link>
+      }
+      className={className}
+    >
       {nothing ? (
         <EmptyNote icon={Inbox} title={t("home:actions.empty_title")} text={t("home:actions.empty_text")} />
       ) : (

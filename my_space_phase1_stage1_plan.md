@@ -25,14 +25,31 @@
 كما يتضمن هذا الإصدار فتح الوصول في القائمة الجانبية وعزل المهام الشخصية وحماية خصوصية الأقسام:
 
 > [!CAUTION]
-> **فتح مساحتي لجميع الأدوار وعزل المهام الشخصية وخصوصية الأقسام**: سيتم استبدال عنصر `activity` في [app-sidebar.tsx](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/client/src/components/app-sidebar.tsx#L51-L55) بعنصر `my_space` وإزالة قيد `isSuperAdmin` عنه (مع إبقاء `budget` و`audit_log` محصورين بـ `isSuperAdmin` كما هو حالياً)، وتفعيل المسارين `/my-space` و`/tasks` معاً، وجعل حقل `tasks.projectId` قابلاً للقيمة الفارغة (`nullable`) في كل من [shared/schema.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/shared/schema.ts#L67-L80) و[server/storage.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/server/storage.ts#L795-L805) و[server/routes.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/server/routes.ts#L1905-L1993) بحيث تكون المهام الشخصية (`type = 'personal'`) معزولة وخاصة بمنشئها بالكامل، مع حجب البيانات المالية والمدفوعات عن حسابات الاستشاري (`organizationSectorType === 'Consultant'`) وحصر سجلات تسليم الوحدات بمن يجتاز `HandoverPermissions.canAccessSection`.
+> **فتح مساحتي لجميع الأدوار وعزل المهام حسب المستخدم والمنظمة**: سيتم استبدال عنصر `activity` في [app-sidebar.tsx](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/client/src/components/app-sidebar.tsx#L51-L55) بعنصر `my_space` وإزالة قيد `isSuperAdmin` عنه (مع إبقاء `budget` و`audit_log` محصورين بـ `isSuperAdmin` كما هو حالياً)، وتفعيل المسارين `/my-space` و`/tasks` معاً، وجعل حقل `tasks.projectId` قابلاً للقيمة الفارغة (`nullable`) وإضافة `tasks.organizationId` في كل من [shared/schema.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/shared/schema.ts#L67-L80) و[server/storage.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/server/storage.ts#L795-L805) و[server/routes.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/server/routes.ts#L1905-L1993) بحيث:
+> - تكون المهام الشخصية (`type = 'personal'`) معزولة وخاصة بمنشئها بالكامل،
+> - وتكون جميع مهام المشاريع في جدول `tasks` **معزولة تماماً داخل منظمة المنشئ فقط** (`organizationId === userOrgId`) رؤيةً وإسناداً (بينما تبقى المراسلات بين الشركات عبر النماذج الرسمية `WIR/NCR/SI/Snags/Permits`)،
+> - مع حجب البيانات المالية والمدفوعات عن حسابات الاستشاري (`organizationSectorType === 'Consultant'`) وحصر سجلات تسليم الوحدات بمن يجتاز `HandoverPermissions.canAccessSection`.
 
 ---
 
-## أسئلة مفتوحة سريعة (Open Questions)
+## القرارات التصميمية المعتمدة (Approved Design Decisions)
 
-1. **الوجهة الافتراضية عند فتح `مساحتي`**: هل تفضّل أن يفتح المستخدم تلقائياً على تبويب **`☀️ يومي (My Day)`** كوضع افتراضي يومي، مع إمكانية التبديل بضغطة واحدة إلى **`🗂️ مساحة العمل (Workspace)`** أو **`✍️ الاعتمادات (Approvals)`**؟ *(موصى به)*.
-2. **نطاق الاعتماد المباشر من داخل مكتب الاعتمادات (`Inline Quick Approve`)**: سنفعّل الاعتماد/الرفض المباشر من داخل لوحة `Approvals` للسجلات ذات القرار المباشر (أوامر الشراء `PO`، أوامر الدفع `PAY`، مطابقة أصول الفواتير `BR`، الإعفاء من الغرامات `Fines`، مستخلصات وأوامر تغيير وتحميلات مقاولي الباطن `SC / VO / CB`، مستخلصات مصفوفة الإنجاز `Progress IPC`، سندات صرف المستودع `Material Issues`، خطوات الرخص `Permit Steps`، ودعوات المشاريع `Project Invitations`)، بينما تفتح طلبات الفحص الهندسي (`WIR` / `MIR` / `MAR` / `SSR`) التي تتطلب تعبئة قوائم فحص موقعية (`revision_checklist_responses`) درج المعاينة السريعة مع زر انتقال فوري لصفحة الطلب `/requests/:requestId`. هل توافق على هذا السلوك؟
+تم حسم كافة القرارات التصميمية للإصدار الأول (`Stage 1`) على النحو التالي:
+
+1. **التوجيه الذكي للوجهة الافتراضية (`Smart Default Landing`)**:
+   - عند فتح `مساحتي` (بدون معلمة `?tab=...` صريحة في الرابط)، يوجّه النظام المستخدم تلقائياً إلى تبويب **`✍️ الاعتمادات (Approvals)`** إذا وُجدت لديه اعتمادات عاجلة أو متأخرة بانتظار قراره، وإلا يفتح على **`☀️ يومي (My Day)`**، مع دعم الروابط المباشرة (`?tab=my-day | workspace | approvals`).
+2. **نطاق الاعتماد المباشر (`Inline Quick Approve`)**:
+   - **اعتماد/إعادة مباشرة دون مغادرة لوحة `Approvals`**: كافة المعاملات المالية والتجارية والإدارية (`PO`, `PAY`, `BR`, `Fines`, `SC / VO / CB`, `Progress IPC`, `Warehouse Material Issues`, `Permit Steps`, `Project Invitations`) **بالإضافة إلى** انتقال مراحل الطلبات المكتبية البسيطة التي لا تتطلب قوائم فحص ميدانية (`SD`, `ASD`, `DSR`, `RFI`, `NCR`, `SI` عبر انتقالات `workflow_transitions` المعتمدة في `/api/requests/:id/move`).
+   - **معاينة سريعة + انتقال للنموذج الكامل (`/requests/:requestId`)**: طلبات الفحص الموقعي وفحص المواد والموردين (`WIR`, `MIR`, `MAR`, `SSR`) لضمان استيفاء قوائم الفحص (`revision_checklist_responses`) وأكواد مراجعة الاستشاري (`A–E`).
+3. **إلزامية التوقيع الشخصي (`Mandatory Saved Signature`)**:
+   - يُشترط على **جميع المعتمدين** وجود صورة توقيع محفوظة في ملفهم الشخصي (`users.signature`) قبل تنفيذ أي قرار اعتماد من مكتب الاعتمادات (`Approvals`). في حال عدم رفع التوقيع بعد، يُقفل زر تنفيذ الاعتماد مع تنبيه واضح ونافذة/زر فوري لرفع صورة التوقيع وحفظها في الملف الشخصي، وتُوثّق كل عملية اعتماد ببصمة `SHA-256` في جدول `approval_attestations`.
+4. **حوكمة المراجعة الفنية مقابل التفويض بالتنفيذ (`Reviewer vs Execution Delegation`)**:
+   - **`تعيين مراجع فني (Assign Reviewer)`**: متاح لأي معتمد مخوّل على السجل لإحالته لزميل في نفس المنظمة لإبداء الرأي الفني دون نقل صلاحية التوقيع النهائي.
+   - **`تفويض التنفيذ والتوقيع بالإنابة (Delegate Execution)`**: محصور بمديري المشاريع (`isProjectManagerPosition`) ومديري المنظمات/النظام (`super_admin`, `developer_admin`, `org_admin`) داخل نفس المنظمة فقط، مع فحص `SoD` و**منع التفويض الفرعي** (`لا يملك المفوَّض إعادة تفويض السجل لطرف ثالث`).
+5. **الترحيل الذكي لمثبّتات `☀️ يومي` (`Smart Rollover for Pinned Items`)**:
+   - تبقى العناصر المثبّتة غير المنجزة في `☀️ يومي` تلقائياً في صباح اليوم التالي مع شارة **`مُرحّلة`** (عندما يكون `pinnedToday = true` و`pinnedTodayDate < today`) وزر بنقرة واحدة **`إلغاء تثبيت المرحّلات القديمة`**.
+6. **عزل تام لمهام جدول `tasks` داخل المنظمة (`Strict Intra-Organization Task Isolation`)**:
+   - تقتصر رؤية وإسناد مهام المشاريع في جدول `tasks` على أعضاء نفس المنظمة (`tasks.organizationId === userOrgId`) حصراً، ولا تُشارك عبر جدول `tasks` بين المطور والمقاول والاستشاري (تبقى المراسلات العابرة للشركات محصورة في النماذج التعاقدية الرسمية).
 
 ---
 
@@ -42,7 +59,7 @@
 
 | القسم في `cpmp` | الجداول الفعلية في [shared/schema.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/shared/schema.ts) | مرجع الصلاحيات وسير العمل الفعلي | مسار الانتقال في [App.tsx](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/client/src/App.tsx) | الظهور في `My Space` |
 | :--- | :--- | :--- | :--- | :--- |
-| **المهام والأنشطة** | `tasks` (تُرقّى لدعم `projectId: null` والحالات الـ 7) | عزل تام لـ `personal` لمنشئها؛ `ProjectPermissions.canView` لمهام المشاريع | `/my-space` و`/tasks` | `My Day` + `Workspace` (قائمة / كانبان / حاويات) |
+| **المهام والأنشطة** | `tasks` (تُرقّى لدعم `projectId: null` و`organizationId` والحالات الـ 7) | عزل تام لـ `personal` لمنشئها؛ وعزل تام لمهام المشاريع داخل نفس المنظمة (`organizationId === userOrgId`) | `/my-space` و`/tasks` | `My Day` + `Workspace` (قائمة / كانبان / حاويات) |
 | **طلبات المشاريع الهندسية** (`WIR`, `MIR`, `MAR`, `SSR`, `DSR`, `SD`, `ASD`, `RFI`, `NCR`, `SI`) | `requests`, `request_revisions`, `request_purposes`, `workflow_steps` | `requestVisibilityClauses` + `memberIsNotifiedAtStep` + `project_workflow_assignments` (`requests`) | `/requests/:requestId` و`/projects/:projectId/requests?tab=...` | فحوصات `scheduled_date` اليوم في `My Day` + المتابعة في `Workspace` + المراجعة في `Approvals` |
 | **قوائم الملاحظات (`Snag List`)** | `snag_lists`, `snag_items` | `ProjectPermissions.canView` + `project_workflow_assignments` (`snag_list: snag_create \| snag_close`) | `/projects/:projectId/snag-list` | الملاحظات المفتوحة/المتأخرة في `My Day` و`Workspace` |
 | **مصفوفة الإنجاز ومستخلصات المالك** | `progress_payment_certificates` | `ProgressMatrixPermissions` (`canApproveCertificate` للاستشاري، `canMarkPaid` للمالك) | `/projects/:projectId/progress-matrix` | اعتماد المستخلص المرفوع (`submitted`) في `Approvals` ومتابعته في `Workspace` |
@@ -90,7 +107,7 @@ flowchart TD
 - **4 أقسام مركّزة قابلة للطي**:
   1. **متأخرات وتجاوزات المهل التعاقدية (`Overdue & SLA Breached`)** — مرتّبة حسب درجة تأثير المسار الحرج (`Critical Path Impact`) وعمر التأخير (بما يوافق عتبات `REQUEST_STALLED_DAYS` في `shared/home.ts` و`DECISION_OVERDUE_DAYS` في `shared/payments.ts`).
   2. **اعتمادات عاجلة اليوم (`Approvals Waiting Today`)** — أهم الاعتمادات المعلّقة مع زر انتقال مباشر لقرار الاعتماد.
-  3. **مستحق أو مثبّت ليومي (`Due & Pinned Today`)** — المهام المستحقة اليوم أو التي ثبّتها المستخدم بنجمة `⭐ يومي` من أي قسم.
+  3. **مستحق أو مثبّت ليومي (`Due & Pinned Today`)** — المهام المستحقة اليوم أو التي ثبّتها المستخدم بنجمة `⭐ يومي` من أي قسم، مع **الترحيل الذكي** لمثبّتات الأيام السابقة غير المكتملة بشارة `مُرحّلة` وزر `إلغاء تثبيت المرحّلات القديمة`.
   4. **فحوصات الموقع والتوريدات المجدولة اليوم (`Scheduled Site Activities Today`)** — طلبات `requests` المجدولة بتاريخ اليوم (`request_revisions.scheduled_date`)، مواعيد معاينة وتسليم الوحدات (`unit_handovers.inspection_date` / `handover_date` للمخوّلين)، وتوريدات أوامر الشراء المتوقعة اليوم (`purchase_orders.expected_delivery_date`).
 
 #### ثانياً: `🗂️ مساحة العمل (Workspace)`
@@ -106,10 +123,10 @@ flowchart TD
 - **تصميم اللوحة المقسّمة (`Split-Pane Decision Desk`)**:
   - **القائمة اليمنى (في RTL)**: بطاقات المعاملات مصنّفة بفلاتر سريعة متوافقة مع أقسام `cpmp` (`الكل` · `هندسي WIR/MIR/SD/NCR` · `مصفوفة الإنجاز IPC` · `مشتريات PO` · `مقاولو باطن SC/VO/CB` · `مالية PAY/BR/Fines` · `مستودع Issues` · `رخص ودعوات`).
   - **لوحة القرار اليسرى (في RTL)**: تعرض ملخص السجل الكامل، المرفقات، البنود المالية، شارة التحقق من **فصل المهام (`SoD`)**، وأزرار الحوكمة الأربعة:
-    1. **الاعتماد المباشر / بالتوقيع الرقمي (`Approve / Sign with SHA-256 Signature`)** — يعرض صورة توقيع المستخدم المحفوظة في ملفه الشخصي (`users.signature` في [shared/schema.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/shared/schema.ts#L198)) ويولّد بصمة رقمية `SHA-256` تحفظ نوع التفويض (`اعتماد قياسي`، `اعتماد بالتوقيع الرقمي`، `اعتماد بصلاحية مصفوفة المشروع project_workflow_assignments`، أو `اعتماد بالإنابة عن المفوِّض`).
+    1. **الاعتماد الإلزامي بالتوقيع الرقمي (`Approve / Sign with Mandatory SHA-256 Signature`)** — يشترط وجود توقيع محفوظ في ملف المستخدم (`users.signature` في [shared/schema.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/shared/schema.ts#L198)) مع إتاحة نافذة رفع فورية للتوقيع إن كان مفقوداً، ويولّد بصمة رقمية `SHA-256` تحفظ نوع التفويض (`اعتماد بالتوقيع الرقمي`، `اعتماد بصلاحية مصفوفة المشروع project_workflow_assignments`، أو `اعتماد بالإنابة عن المفوِّض`).
     2. **إعادة للمراجعة / رفض مسبب (`Return / Reject`)** مع إلزامية ذكر السبب.
-    3. **تعيين مراجع فني (`Assign Reviewer`)** — يرسل المعاملة لمهندس/حاسب كميات في نفس المنظمة لإبداء الرأي الفني مع بقاء القرار النهائي والمساءلة (`Accountable`) لدى المدير.
-    4. **تفويض التنفيذ (`Delegate Execution`)** — يفوّض زميلاً مؤهلاً في نفس المنظمة (مع فحص عدم تعارض `SoD` وبقاء الأصل `Accountable` مسجّلاً في `audit_events.actingOnBehalfOfUserId` المدعوم في [shared/schema.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/shared/schema.ts#L3586) و[server/audit-service.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/server/audit-service.ts#L30)).
+    3. **تعيين مراجع فني (`Assign Reviewer`)** — متاح لأي معتمد مخوّل لإرسال المعاملة لزميل في نفس المنظمة لإبداء الرأي الفني مع بقاء القرار النهائي والمساءلة (`Accountable`) لدى المعتمد الأصلي.
+    4. **تفويض التنفيذ (`Delegate Execution`)** — متاح حصراً لمديري المشاريع ومديري المنظمات/النظام لتفويض زميل مؤهل في نفس المنظمة (مع منع التفويض الفرعي، وفحص عدم تعارض `SoD`، وتسجيل المفوِّض الأصلي في `audit_events.actingOnBehalfOfUserId` المدعوم في [shared/schema.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/shared/schema.ts#L3586) و[server/audit-service.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/server/audit-service.ts#L30)).
 
 ---
 
@@ -121,10 +138,11 @@ flowchart TD
 تحديث جدول `tasks` (الأسطر 67–80) ومخططات التحقق `insertTaskSchema` / `updateTaskSchema` (الأسطر 1267–1275) بشكل متوافق كلياً مع السجلات الحالية ومزامنة `permit_step`، وإضافة الجداول الأربعة الرشيقة الخاصة بالإصدار الأول فقط:
 
 ```typescript
-// 1. ترقية جدول tasks لدعم المهام الشخصية الخاصة (projectId nullable) والمسار الحرج والحالات الـ 7
+// 1. ترقية جدول tasks لدعم المهام الشخصية الخاصة (projectId nullable) والعزل التام حسب المنظمة (organizationId) والحالات الـ 7
 export const tasks = pgTable("tasks", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   projectId: varchar("project_id").references(() => projects.id, { onDelete: "cascade" }), // Nullable للمهام الشخصية!
+  organizationId: varchar("organization_id").references(() => organizations.id, { onDelete: "cascade" }), // عزل تام لمهام المشاريع داخل منظمة المنشئ
   title: text("title").notNull(),
   description: text("description"),
   type: text("type").notNull().default("general"), // يحافظ على general | inspection_request | permission_request | approval_request | permit_step + يضيف personal | project | workflow | approval | review | meeting_action | contract_action | procurement_action | commercial_action
@@ -134,7 +152,7 @@ export const tasks = pgTable("tasks", {
   priority: text("priority").notNull().default("medium"), // low | medium | high | urgent
   criticalPathImpact: varchar("critical_path_impact", { length: 16 }).notNull().default("none"), // none | low | medium | high | critical
   status: text("status").notNull().default("not_started"), // backlog | not_started | in_progress | waiting_review | waiting_approval | blocked | completed (يدعم أيضاً todo / in-progress للتوافق مع permits-service.ts)
-  visibility: text("visibility").notNull().default("project"), // private | project
+  visibility: text("visibility").notNull().default("org_project"), // private | org_project
   dueDate: date("due_date"),
   completedAt: timestamp("completed_at"),
   completedBy: varchar("completed_by").references(() => users.id, { onDelete: "set null" }),
@@ -226,7 +244,9 @@ export const approvalAttestations = pgTable("approval_attestations", {
 #### [MODIFY] [shared/permissions.ts](file:///c:/Users/TechSpec/OneDrive%20-%20Fursan%20Al-Nama%20Co.%20Ltd/المستندات/GitHub/cpmp/shared/permissions.ts)
 إضافة `MySpacePermissions` للتحقق من:
 - خصوصية المهام الشخصية (`type === 'personal' || visibility === 'private'`) لمنشئها (`createdBy === user.id`) حصراً دون استثناء أي دور إداري،
-- قصر التفويض وتعيين المراجع داخل نفس المنظمة (`same organizationId`)،
+- عزل مهام المشاريع في جدول `tasks` داخل نفس المنظمة فقط (`task.organizationId === userOrgId`) رؤيةً وتعديلاً وإسناداً،
+- اشتراط وجود توقيع محفوظ في الملف الشخصي (`Boolean(user.signature?.trim())`) قبل السماح بأي اعتماد من مكتب الاعتمادات،
+- إتاحة `assign_reviewer` لأي معتمد مخوّل داخل نفس المنظمة، وحصر `delegate_execution` بمديري المشاريع (`isProjectManagerPosition`) ومديري المنظمات/النظام داخل نفس المنظمة مع **منع التفويض الفرعي** (`!activeDelegationForUser`),
 - منع تعارض فصل المهام (`SoD`) في أوامر الدفع (`payment_orders`) ومستخلصات مقاولي الباطن (`payment_subcontractor_certificates`) ومستخلصات مصفوفة الإنجاز (`progress_payment_certificates`) (`preparer/submittedBy !== approver` و`preparer/submittedBy !== delegate`)،
 - فحص حجب القيم المالية (`canSeeCommercialValues`) بحيث تُحجب عن قطاع `Consultant` وغير المخوّلين.
 
@@ -309,7 +329,8 @@ export const approvalAttestations = pgTable("approval_attestations", {
 3. **اختبار التهجير والتكامل الأمني (`scripts/test-my-space-stage1.ts`)**:
    - تشغيل `npm run db:migrate-my-space` (`npx tsx --env-file=.env migrate_my_space_stage1.ts`) والتحقق آلياً من:
      - عدم تكرار خطوات الرخص (`permit_transaction_steps`) مع المهام المنسوخة في `tasks` (`sourceType = 'permit_step'`)، واستمرار عمل `permitsService.applyTaskStatus`،
-     - نجاح إنشاء مهمة شخصية بحقل `projectId = null` وعزلها التام بحيث لا يراها أي مستخدم آخر حتى لو كان `org_admin` أو `super_admin` (سواء عبر `/api/my-space/*` أو `/api/tasks`)،
+     - نجاح إنشاء مهمة شخصية بحقل `projectId = null` وعزلها التام بحيث لا يراها أي مستخدم آخر حتى لو كان `org_admin` أو `super_admin`، وعزل مهام المشاريع داخل منظمة المنشئ فقط بحيث لا يراها المقاول أو الاستشاري الخارجي،
+     - رفض تنفيذ أي اعتماد عبر `POST /api/my-space/approvals/decide` إذا كان `users.signature` فارغاً، وحظر التفويض بالتنفيذ (`delegate_execution`) عن غير المديرين وحظر التفويض الفرعي،
      - حجب القيم المالية والمدفوعات (`commercial === null`) عن حسابات الاستشاري (`Consultant`)، وحجب سجلات تسليم الوحدات عن غير المخوّلين بـ `HandoverPermissions`،
      - منع اعتماد المستخدم لمستخلص (`SC` / `Progress IPC`) أو أمر دفع (`PAY`) أعدّه بنفسه (`SoD`)،
      - توليد وحفظ بصمة `SHA-256` في `approval_attestations` وتسجيل `actingOnBehalfOfUserId` في `audit_events` عند التفويض.
