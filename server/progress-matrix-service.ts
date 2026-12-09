@@ -1,7 +1,7 @@
 // مصفوفة أوزان ونسب الإنجاز + المستخلصات — server-side data access and business rules.
 // All percentages are computed with @shared/progress-matrix so server and client agree.
 import { randomUUID } from "crypto";
-import { db } from "./db";
+import { db, executeReadOnlySql } from "./db";
 import { sql, eq, and, inArray } from "drizzle-orm";
 import {
   projects, workLocations, workLevels, workListActivities,
@@ -172,7 +172,7 @@ export async function getMatrixPayload(projectId: string, permissions: MatrixPer
 export async function getMatrixSummary(projectId: string) {
   const data = await loadMatrixData(projectId);
   const s = computeSummary({ ...data.settings, nodes: data.nodes, units: data.units, cells: data.cells });
-  const [{ count }] = rowsOf(await db.execute(sql`SELECT COUNT(*)::int AS count FROM progress_payment_certificates WHERE project_id = ${projectId}`));
+  const [{ count }] = rowsOf(await executeReadOnlySql(sql`SELECT COUNT(*)::int AS count FROM progress_payment_certificates WHERE project_id = ${projectId}`));
   return {
     projectProgress: round(s.projectProgress, 2),
     nodeCount: data.nodes.length,
@@ -401,7 +401,7 @@ async function deleteCellsForNodes(exec: Executor, projectId: string, userId: st
 }
 
 export async function getCellHistory(projectId: string, nodeId: string, unitId: string) {
-  const [cell] = rowsOf(await db.execute(sql`
+  const [cell] = rowsOf(await executeReadOnlySql(sql`
     SELECT c.percent, c.source, c.locked, c.revision_id, c.updated_at, u.full_name AS updated_by_name,
            r.request_number, r.id AS request_id, rr.approval_status_code
     FROM progress_cells c
@@ -410,7 +410,7 @@ export async function getCellHistory(projectId: string, nodeId: string, unitId: 
     LEFT JOIN requests r ON r.id = rr.request_id
     WHERE c.project_id = ${projectId} AND c.node_id = ${nodeId} AND c.work_location_id = ${unitId}
   `));
-  const logs = rowsOf(await db.execute(sql`
+  const logs = rowsOf(await executeReadOnlySql(sql`
     SELECT l.id, l.old_percent, l.new_percent, l.source, l.revision_id, l.request_number, l.reason, l.changed_at,
            u.full_name AS changed_by_name
     FROM progress_cell_logs l
@@ -726,7 +726,7 @@ export async function saveWeights(projectId: string, entries: { id: string; weig
 
 // Levels used by WIRs of this project for an activity (for "split by level").
 export async function getActivityLevels(projectId: string, activityId: string) {
-  return rowsOf(await db.execute(sql`
+  return rowsOf(await executeReadOnlySql(sql`
     SELECT DISTINCT lvl.id, lvl.code, lvl.name_english AS "nameEn", lvl.name_arabic AS "nameAr", lvl.sort_order AS "sortOrder"
     FROM requests r
     JOIN request_types rt ON rt.id = r.request_type_id AND rt.code = 'WIR'
@@ -1029,7 +1029,7 @@ async function requireCertificate(exec: Executor, projectId: string, certId: str
 }
 
 export async function listCertificates(projectId: string) {
-  const rows = rowsOf(await db.execute(sql`
+  const rows = rowsOf(await executeReadOnlySql(sql`
     SELECT c.*, cu.full_name AS created_by_name,
            (SELECT COUNT(*)::int FROM progress_payment_certificate_lines l WHERE l.certificate_id = c.id) AS line_count
     FROM progress_payment_certificates c
@@ -1053,7 +1053,7 @@ function mapCertRow(c: any) {
 }
 
 export async function getCertificate(projectId: string, certId: string) {
-  const [row] = rowsOf(await db.execute(sql`
+  const [row] = rowsOf(await executeReadOnlySql(sql`
     SELECT c.*, cu.full_name AS created_by_name, su.full_name AS submitted_by_name, au.full_name AS approved_by_name,
            pu.full_name AS paid_by_name, ru.full_name AS rejected_by_name
     FROM progress_payment_certificates c

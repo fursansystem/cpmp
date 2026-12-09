@@ -20,6 +20,7 @@
     "db:migrate-language": "tsx --env-file=.env migrate_language.ts",
     "db:migrate-my-space": "tsx --env-file=.env migrate_my_space_stage1.ts",
     "test:webhooks": "tsx --env-file=.env scripts/test-webhooks.ts",
+    "test:replica": "tsx --env-file=.env scripts/test-read-replica.ts",
     "i18n:scan": "node scripts/i18n-scan.mjs",
     "i18n:check": "node scripts/i18n-scan.mjs --done"
   },

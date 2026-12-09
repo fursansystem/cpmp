@@ -59,7 +59,7 @@ import {
 import { ZodError, z } from "zod";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
-import { db } from "./db";
+import { db, executeReadOnlySql } from "./db";
 import { inArray, eq, ne, and, sql, or, isNotNull, isNull, desc, notInArray, gte, lte } from "drizzle-orm";
 import { requests, requestRevisions, requestWorkLocations, requestPurposes, workListActivities, workListChapters, workListDivisions, workLevels, requestWorkLevels, projectFolders, requestDeliveries, deliveries, deliveryItems, suppliers, requestSuppliers, supplierAttachments, materials, materialAttachments, quotations, documents, requestDocuments, requestAttachments, requestTypes, users, snagLists, paymentBillRequests, paymentOrders } from "@shared/schema";
 import {
@@ -992,7 +992,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const sqlChunks = projectIds.map(id => sql`${id}`);
       const joinedIds = sql.join(sqlChunks, sql`, `);
 
-      const result = await db.execute(sql`
+      const result = await executeReadOnlySql(sql`
         SELECT project_id, COUNT(DISTINCT lowercase_name) as count
         FROM (
           SELECT project_id, LOWER(COALESCE(file_name, name, '')) as lowercase_name

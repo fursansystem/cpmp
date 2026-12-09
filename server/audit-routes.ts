@@ -1,5 +1,5 @@
 import type { Express, Request, Response, NextFunction } from "express";
-import { db } from "./db";
+import { db, executeReadOnlySql } from "./db";
 import {
   auditEvents,
   auditEntityLinks,
@@ -710,7 +710,7 @@ export function registerAuditRoutes(app: Express) {
           })
           .from(users)
           .limit(300),
-        db.execute(sql`
+        executeReadOnlySql(sql`
           SELECT
             ARRAY(SELECT DISTINCT module FROM audit_events WHERE module IS NOT NULL ORDER BY module) AS modules,
             ARRAY(SELECT DISTINCT event_category FROM audit_events WHERE event_category IS NOT NULL ORDER BY event_category) AS categories,

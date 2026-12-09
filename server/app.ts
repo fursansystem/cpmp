@@ -13,6 +13,7 @@ import bcrypt from "bcryptjs";
 import { registerRoutes } from "./routes";
 import { storage } from "./storage";
 import { sessionMiddleware } from "./session";
+import { dbReplicaRoutingMiddleware, getDbReplicaStatus, withPrimaryDb } from "./db";
 import { auditContextMiddleware } from "./audit-service";
 import { automaticTier1AuditMiddleware, registerAuditRoutes } from "./audit-routes";
 
@@ -54,9 +55,23 @@ app.use(sessionMiddleware);
 app.use(passport.initialize());
 app.use(passport.session());
 
+// Route read queries to Neon Read Replica on GET/HEAD while keeping mutations & immediate post-write reads on Primary
+app.use(dbReplicaRoutingMiddleware);
+
 // Enterprise Audit Execution Context (AsyncLocalStorage) & Tier-1 Mutation Auditing
 app.use(auditContextMiddleware);
 app.use(automaticTier1AuditMiddleware);
+
+app.get("/api/system/db-replica-status", (req, res) => {
+  const user = req.user as any;
+  if (!user) {
+    return res.status(401).json({ error: "Authentication required" });
+  }
+  if (!["super_admin", "developer_admin", "org_admin"].includes(user.role)) {
+    return res.status(403).json({ error: "Admin access required" });
+  }
+  return res.json(getDbReplicaStatus());
+});
 
 passport.use(new LocalStrategy(async (username, password, done) => {
   try {
@@ -94,7 +109,8 @@ passport.serializeUser((user: any, done) => {
 
 passport.deserializeUser(async (id: string, done) => {
   try {
-    const user = await storage.getUser(id);
+    // Always deserialize session identity from primary or fresh cache to avoid auth race right after profile/role update
+    const user = await withPrimaryDb(() => storage.getUser(id));
     done(null, user);
   } catch (error) {
     done(error);
