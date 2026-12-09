@@ -122,6 +122,18 @@
     "emergency": "Emergency purchase",
     "legacy": "Predates the system"
   },
+  "discrepancy_type": {
+    "shortage": "Shortage",
+    "damaged_rejected": "Damaged / Rejected on arrival",
+    "overage": "Overage vs DN",
+    "wrong_item": "Wrong item"
+  },
+  "discrepancy_resolution_action": {
+    "replaced_shipment": "Replaced by follow-up shipment",
+    "credit_note": "Supplier credit note / adjusted invoice",
+    "accepted_adjustment": "Accepted via settlement / PO adjustment",
+    "supplier_return": "Returned overage / damaged goods to supplier"
+  },
   "manual_movement": {
     "adjustment_in": "Stocktake adjustment — increase",
     "adjustment_out": "Stocktake adjustment — decrease",
@@ -239,5 +251,20 @@
     "client_confirmed": "Client Confirmed",
     "transferred": "Transferred",
     "skipped": "Not Applicable"
+  },
+  "unified_work_status": {
+    "backlog": "Backlog",
+    "not_started": "Not Started",
+    "in_progress": "In Progress",
+    "waiting_review": "Waiting Review",
+    "waiting_approval": "Waiting Approval",
+    "blocked": "Blocked / Returned",
+    "completed": "Completed"
+  },
+  "attestation_mode": {
+    "digital_signature": "Verified Digital Signature",
+    "delegated_matrix_authority": "Project Workflow Matrix Authority",
+    "acting_on_behalf_of": "Acting on Behalf of Delegator",
+    "standard": "Standard Approval"
   }
 }

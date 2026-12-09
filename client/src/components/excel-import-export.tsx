@@ -1,7 +1,7 @@
 import { useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Download, Upload } from "lucide-react";
-import * as XLSX from "xlsx";
+import { exportSheetsToExcel, readExcelAsJson } from "@/lib/excel-utils";
 import { toast } from "@/hooks/use-toast";
 
 interface ColumnMapping {
@@ -27,7 +27,7 @@ export function ExcelImportExport({
 }: ExcelImportExportProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const handleExport = () => {
+  const handleExport = async () => {
     if (data.length === 0) {
       toast({
         title: "No data to export",
@@ -45,15 +45,9 @@ export function ExcelImportExport({
       return row;
     });
 
-    const worksheet = XLSX.utils.json_to_sheet(exportData);
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, entityName);
-
-    const colWidths = columns.map((col) => ({ wch: Math.max(col.header.length + 5, 15) }));
-    worksheet["!cols"] = colWidths;
-
+    const colWidths = columns.map((col) => Math.max(col.header.length + 5, 15));
     const fileName = `${entityName.toLowerCase().replace(/\s+/g, "_")}_${new Date().toISOString().split("T")[0]}.xlsx`;
-    XLSX.writeFile(workbook, fileName);
+    await exportSheetsToExcel(fileName, [{ name: entityName, rows: exportData, colWidths }]);
 
     toast({
       title: "Export successful",
@@ -70,11 +64,7 @@ export function ExcelImportExport({
     if (!file) return;
 
     try {
-      const arrayBuffer = await file.arrayBuffer();
-      const workbook = XLSX.read(arrayBuffer);
-      const sheetName = workbook.SheetNames[0];
-      const worksheet = workbook.Sheets[sheetName];
-      const jsonData = XLSX.utils.sheet_to_json(worksheet) as Record<string, unknown>[];
+      const jsonData = await readExcelAsJson(file);
 
       if (jsonData.length === 0) {
         toast({
@@ -161,7 +151,7 @@ export function ExcelImportExport({
     }
   };
 
-  const downloadTemplate = () => {
+  const downloadTemplate = async () => {
     const templateData = [
       columns.reduce((acc, col) => {
         acc[col.header] = col.required ? "(required)" : "(optional)";
@@ -169,14 +159,11 @@ export function ExcelImportExport({
       }, {} as Record<string, string>),
     ];
 
-    const worksheet = XLSX.utils.json_to_sheet(templateData);
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, "Template");
-
-    const colWidths = columns.map((col) => ({ wch: Math.max(col.header.length + 5, 15) }));
-    worksheet["!cols"] = colWidths;
-
-    XLSX.writeFile(workbook, `${entityName.toLowerCase().replace(/\s+/g, "_")}_template.xlsx`);
+    const colWidths = columns.map((col) => Math.max(col.header.length + 5, 15));
+    await exportSheetsToExcel(
+      `${entityName.toLowerCase().replace(/\s+/g, "_")}_template.xlsx`,
+      [{ name: "Template", rows: templateData, colWidths }],
+    );
   };
 
   return (

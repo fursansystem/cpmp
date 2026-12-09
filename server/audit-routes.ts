@@ -456,6 +456,55 @@ export function classifyApiMutation(
     };
   }
 
+  // 14. My Space (Tasks, Planner Buckets, Delegations, and SHA-256 Approvals)
+  if (path.startsWith("/api/my-space")) {
+    if (path.includes("/approvals/decide")) {
+      const dec = body?.decision === "reject" ? "REJECT" : "APPROVE";
+      return {
+        module: "MY_SPACE_APPROVALS",
+        entityType: String(body?.entityType || "APPROVAL_DECISION").toUpperCase(),
+        actionType: isDenied ? "ACCESS_DENIED" : dec,
+        eventCategory: isDenied ? "SECURITY" : "WORKFLOW",
+        eventCode: isDenied
+          ? "SECURITY.APPROVAL.DENIED"
+          : dec === "APPROVE"
+          ? "WORKFLOW.APPROVAL.SIGNED_SHA256"
+          : "WORKFLOW.APPROVAL.RETURNED",
+        riskLevel: isDenied ? "CRITICAL" : "HIGH",
+        descriptionAr: isDenied
+          ? `محاولة اعتماد مرفوضة أمنياً (SoD / توقيع مفقود) على (${body?.entityType || ""})`
+          : dec === "APPROVE"
+          ? `اعتماد وتوقيع رقمي من مكتب الاعتمادات (${body?.entityType || ""})`
+          : `رفض / إعادة معاملة من مكتب الاعتمادات (${body?.entityType || ""})`,
+        descriptionEn: `My Space Approval ${dec}`,
+      };
+    }
+    if (path.includes("/delegations")) {
+      const act = path.includes("/recall") ? "VOID" : m === "POST" ? "CREATE" : "UPDATE";
+      return {
+        module: "MY_SPACE_GOVERNANCE",
+        entityType: "WORK_DELEGATION",
+        actionType: isDenied ? "ACCESS_DENIED" : act,
+        eventCategory: isDenied ? "SECURITY" : "WORKFLOW",
+        eventCode: isDenied ? "SECURITY.DELEGATION.DENIED" : `WORKFLOW.DELEGATION.${act}D`,
+        riskLevel: "HIGH",
+        descriptionAr: `إجراء تفويض / مراجعة فنية في مساحتي (${path})`,
+        descriptionEn: `My Space Delegation ${act}`,
+      };
+    }
+    const act = m === "POST" ? "CREATE" : m === "DELETE" ? "DELETE" : "UPDATE";
+    return {
+      module: "MY_SPACE_WORKSPACE",
+      entityType: path.includes("/buckets") ? "WORK_BUCKET" : path.includes("/overlays") ? "WORK_OVERLAY" : "TASK",
+      actionType: isDenied ? "ACCESS_DENIED" : act,
+      eventCategory: isDenied ? "SECURITY" : "WORKFLOW",
+      eventCode: `MY_SPACE.ITEM.${act}D`,
+      riskLevel: "LOW",
+      descriptionAr: `تحديث عنصر في مساحتي (${body?.title || body?.nameAr || path})`,
+      descriptionEn: `My Space ${act}`,
+    };
+  }
+
   // Fallback for any other state-mutating API call
   const defaultAct = m === "POST" ? "CREATE" : m === "DELETE" ? "DELETE" : "UPDATE";
   return {

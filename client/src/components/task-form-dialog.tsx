@@ -52,10 +52,14 @@ export function TaskFormDialog({ task, trigger, onSubmit, open: controlledOpen, 
       status: task.status as "todo" | "in-progress" | "completed",
       priority: task.priority as "low" | "medium" | "high" | "urgent",
       type: (task as any).type as "general" | "inspection_request" | "permission_request" | "approval_request",
+      criticalPathImpact: (task.criticalPathImpact as any) || "none",
+      visibility: (task.visibility as any) || "org_project",
     } : {
       status: "todo" as const,
       priority: "medium" as const,
       type: "general" as const,
+      criticalPathImpact: "none" as const,
+      visibility: "org_project" as const,
     },
   });
 
@@ -122,7 +126,7 @@ export function TaskFormDialog({ task, trigger, onSubmit, open: controlledOpen, 
             <div className="space-y-2">
               <Label htmlFor="projectId">Project *</Label>
               <Select
-                value={watch("projectId")}
+                value={watch("projectId") || undefined}
                 onValueChange={(value) => setValue("projectId", value)}
               >
                 <SelectTrigger data-testid="select-project">

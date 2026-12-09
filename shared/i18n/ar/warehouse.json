@@ -156,7 +156,8 @@
       "in": "استلام",
       "out": "صرف",
       "transfer_in": "تحويل وارد",
-      "transfer_out": "تحويل صادر"
+      "transfer_out": "تحويل صادر",
+      "receipt_reversal": "عكس استلام ملغي"
     }
   },
   "approvers_dialog": {

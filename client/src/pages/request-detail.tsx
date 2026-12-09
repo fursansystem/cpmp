@@ -1122,6 +1122,7 @@ export default function RequestDetail() {
 
   const { data: projectDeliveries = [] } = useQuery<Delivery[]>({
     queryKey: ["/api/projects", request?.projectId, "deliveries"],
+    select: (rows) => rows.filter((d) => d.status !== "cancelled"),
     enabled: !!request?.projectId && showEditRequestDetails && isMIR,
   });
 

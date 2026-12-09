@@ -11,7 +11,7 @@ import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
 import { money, fmtDate, fmtDateTime } from "@/lib/i18n-format";
 import { cn } from "@/lib/utils";
-import type { AttachmentEntityType, PaymentEntityType, PoSummary } from "@shared/payments";
+import type { AttachmentEntityType, OpenDeliveryDiscrepancy, PaymentEntityType, PoSummary } from "@shared/payments";
 import type { ProjectPaymentsPermissions } from "@shared/payments-workflow";
 import { enumText, type EnumGroup } from "@/lib/enums";
 import { useTranslation } from "react-i18next";
@@ -596,6 +596,7 @@ export interface PaymentsOverview {
   permits: PermitFeeRow[];
   fines: any[];
   purchaseOrders: PoSummary[];
+  openDiscrepancies?: OpenDeliveryDiscrepancy[];
   suppliers: { id: string; projectId: string; name: string; taxNumber: string | null }[];
 }
 
@@ -615,6 +616,55 @@ export function PoOverAlert({ po, projected }: { po: { poNumber: string; value: 
       <span>
         <b>{t("po.alert")}</b> {t("po.over_alert", { poNumber: po.poNumber, projected: money(projected), value: money(po.value), excess: money(projected - po.value) })}
       </span>
+    </div>
+  );
+}
+
+// Advisory 3-way match alert, never a block: warehouse received a different quantity than the supplier's DN.
+export function OpenDiscrepancyAlert({ discrepancies }: { discrepancies?: OpenDeliveryDiscrepancy[] | null }) {
+  const { t } = useTranslation("payments");
+  if (!discrepancies || discrepancies.length === 0) return null;
+  return (
+    <div className="rounded-xl border border-amber-500/50 bg-amber-50/80 dark:bg-amber-900/15 p-3 text-xs space-y-2 text-amber-950 dark:text-amber-200">
+      <div className="flex items-start gap-2">
+        <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
+        <div className="space-y-0.5">
+          <p className="font-bold">
+            {t("po.discrepancy_alert_title", { count: discrepancies.length })}
+          </p>
+          <p className="text-[11px] text-amber-900/80 dark:text-amber-200/80">
+            {t("po.discrepancy_alert_hint")}
+          </p>
+        </div>
+      </div>
+      <div className="space-y-1.5 ps-6">
+        {discrepancies.map((d) => (
+          <div key={d.deliveryId} className="rounded-lg bg-white/70 dark:bg-background/40 border border-amber-500/25 px-2.5 py-1.5 space-y-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <Link
+                href={`/projects/${d.projectId}/deliveries?q=${encodeURIComponent(d.shipmentNumber)}`}
+                className="font-mono font-bold text-primary hover:underline"
+              >
+                {d.shipmentNumber}
+              </Link>
+              <span className="text-[11px] text-muted-foreground">{d.arrivalDate}</span>
+            </div>
+            {d.items.map((it, idx) => (
+              <p key={idx} className="text-[11px] leading-snug">
+                {t("po.discrepancy_line", {
+                  material: it.materialName,
+                  dn: it.dnQuantity,
+                  actual: it.arrivalQuantity,
+                  unit: it.unit,
+                  diff: it.variance > 0 ? `+${it.variance}` : String(it.variance),
+                })}
+                {it.discrepancyType ? ` · ${enumText("discrepancy_type", it.discrepancyType)}` : ""}
+                {it.discrepancyNotes ? ` — ${it.discrepancyNotes}` : ""}
+              </p>
+            ))}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -644,6 +694,9 @@ export function PoCard({ po }: { po: PoSummary }) {
         {stat(t("po.remaining"), po.remaining, po.over ? "text-destructive" : "")}
       </div>
       {po.over && <PoOverAlert po={po} projected={po.committed} />}
+      {po.openDiscrepancies && po.openDiscrepancies.length > 0 && (
+        <OpenDiscrepancyAlert discrepancies={po.openDiscrepancies} />
+      )}
     </div>
   );
 }

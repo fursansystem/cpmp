@@ -1,6 +1,6 @@
 // Excel import/export and bilingual Printable IPC Statement for Subcontractor BOQ & Certificates
 import ExcelJS from "exceljs";
-import * as XLSX from "xlsx";
+import { readExcelAsMatrix } from "@/lib/excel-utils";
 
 function downloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -196,14 +196,8 @@ export async function parseContractBoqExcel(
   file: File,
   defaultBillingMode: BoqBillingMode,
 ): Promise<{ items: ContractBoqItemDto[]; warnings: string[] }> {
-  const data = await file.arrayBuffer();
-  const wb = XLSX.read(data, { type: "array" });
-  const sheetName = wb.SheetNames[0];
-  if (!sheetName) return { items: [], warnings: ["No worksheet found in file"] };
-  const sheet = wb.Sheets[sheetName];
-
   // Read as 2D array of cells to support dynamic header row detection (template vs exported BOQ with titles)
-  const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: "" });
+  const matrix = await readExcelAsMatrix(file);
   if (!matrix || matrix.length === 0) return { items: [], warnings: ["File is empty"] };
 
   const normalizeKey = (k: unknown) =>

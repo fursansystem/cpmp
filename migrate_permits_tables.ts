@@ -208,6 +208,11 @@ async function moveClearances() {
   }
 
   await db.transaction(async (tx) => {
+    const cols = await tx.execute(sql`SELECT 1 FROM information_schema.columns WHERE table_name = 'payment_orders' AND column_name = 'clearance_id'`);
+    const hasClearanceId = cols.rows.length > 0;
+    const orderMatch = (alias: string) =>
+      sql.raw(hasClearanceId ? `(o.clearance_id = ${alias}.id OR o.permit_transaction_id = ${alias}.id)` : `o.permit_transaction_id = ${alias}.id`);
+
     const moved = await tx.execute(sql`
       WITH base AS (
         SELECT COALESCE(MAX(seq), 0) AS mx, project_id FROM permit_transactions GROUP BY project_id
@@ -227,7 +232,7 @@ async function moveClearances() {
         n.title, 'other', n.authority,
         CASE n.status WHEN 'pending' THEN 'not_started' WHEN 'obtained' THEN 'completed' ELSE n.status END,
         n.responsible_name, n.reference_no, n.due_date, n.issue_date, n.expiry_date, n.fee_amount, n.fee_paid,
-        CASE WHEN n.fee_paid THEN (SELECT MAX(o.paid_at) FROM payment_orders o WHERE o.clearance_id = n.id AND o.status = 'paid') END,
+        CASE WHEN n.fee_paid THEN (SELECT MAX(o.paid_at) FROM payment_orders o WHERE ${orderMatch("n")} AND o.status = 'paid') END,
         n.notes, n.created_by, n.created_at, n.updated_at
       FROM numbered n
       RETURNING id
@@ -240,7 +245,7 @@ async function moveClearances() {
       SELECT t.id, t.project_id, 1, 'سداد الرسوم', 'developer', true,
         CASE
           WHEN t.fee_paid THEN 'done'
-          WHEN EXISTS (SELECT 1 FROM payment_orders o WHERE o.clearance_id = t.id AND o.status NOT IN ('rejected', 'cancelled')) THEN 'in_progress'
+          WHEN EXISTS (SELECT 1 FROM payment_orders o WHERE ${orderMatch("t")} AND o.status NOT IN ('rejected', 'cancelled')) THEN 'in_progress'
           ELSE 'pending'
         END,
         t.fee_paid_at,
@@ -268,8 +273,7 @@ async function moveClearances() {
     `);
 
     // Payment orders follow their licence to the new record
-    const cols = await tx.execute(sql`SELECT 1 FROM information_schema.columns WHERE table_name = 'payment_orders' AND column_name = 'clearance_id'`);
-    if (cols.rows.length > 0) {
+    if (hasClearanceId) {
       await tx.execute(sql`UPDATE payment_orders SET permit_transaction_id = clearance_id WHERE clearance_id IS NOT NULL AND permit_transaction_id IS NULL`);
     }
 
@@ -281,7 +285,7 @@ async function moveClearances() {
     if (w) await tx.execute(sql`UPDATE webhooks SET events = array_replace(events, 'clearance', 'permit') WHERE 'clearance' = ANY(events)`);
     if (d) await tx.execute(sql`UPDATE webhook_deliveries SET event = 'permit' WHERE event = 'clearance' AND status = 'pending'`);
 
-    if (cols.rows.length > 0) await tx.execute(sql`ALTER TABLE payment_orders DROP COLUMN clearance_id`);
+    if (hasClearanceId) await tx.execute(sql`ALTER TABLE payment_orders DROP COLUMN clearance_id`);
     await tx.execute(sql`DROP TABLE payment_clearances`);
   });
   console.log("Dropped payment_clearances and payment_orders.clearance_id.");

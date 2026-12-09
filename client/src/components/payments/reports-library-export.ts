@@ -1,4 +1,5 @@
 import { enumLabelBilingual } from "@/lib/enums";
+import { exportSheetsToExcel as writeExcelSheets } from "@/lib/excel-utils";
 
 export interface Sheet {
   name: string;
@@ -21,12 +22,13 @@ export const poFlagAr = (p: any) =>
   p.over ? "تجاوز القيمة" : p.goodsNotInvoiced > 0.005 ? "بضاعة مستلمة بلا فاتورة" : p.noActivity ? "بلا حركة مالية" : p.status === "draft" ? "مسودة" : "";
 
 export async function exportSheetsToExcel(title: string, sheets: Sheet[]) {
-  const XLSX = await import("xlsx");
-  const wb = XLSX.utils.book_new();
-  for (const s of sheets) {
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(s.rows.length ? s.rows : [{ "—": "لا توجد بيانات" }]), s.name.slice(0, 31));
-  }
-  XLSX.writeFile(wb, `${title}-${todayIso()}.xlsx`);
+  await writeExcelSheets(
+    `${title}-${todayIso()}.xlsx`,
+    sheets.map((s) => ({
+      name: s.name.slice(0, 31),
+      rows: s.rows.length ? s.rows : [{ "—": "لا توجد بيانات" }],
+    })),
+  );
 }
 
 export function buildAgingSheet(rows: { type: string; party: string; buckets: number[] }[], buckets: readonly string[]): Sheet {

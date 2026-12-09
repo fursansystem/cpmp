@@ -87,8 +87,12 @@ const multiDeliveryFormSchema = z.object({
     id: z.string().optional(),
     materialName: z.string().min(1, "Required"),
     materialId: z.string().optional().nullable(),
+    poItemId: z.string().optional().nullable(),
     materialDescription: z.string().optional().nullable(),
     arrivalQuantity: z.string().min(1, "Required"),
+    dnQuantity: z.string().optional().nullable(),
+    discrepancyType: z.string().optional().nullable(),
+    discrepancyNotes: z.string().optional().nullable(),
     unit: z.string().min(1, "Required"),
     category: z.string().optional().nullable(),
   })).min(1, "At least one material is required to save"),
@@ -194,8 +198,12 @@ export function DeliveryFormDialog({
           id: item.id,
           materialName: item.materialName,
           materialId: (item as any).materialId || null,
+          poItemId: (item as any).poItemId || null,
           materialDescription: item.materialDescription || "",
           arrivalQuantity: item.arrivalQuantity.toString(),
+          dnQuantity: (item as any).dnQuantity != null ? String((item as any).dnQuantity) : item.arrivalQuantity.toString(),
+          discrepancyType: (item as any).discrepancyType || null,
+          discrepancyNotes: (item as any).discrepancyNotes || "",
           unit: item.unit,
           category: (item as any).category || "",
         })),
@@ -265,8 +273,12 @@ export function DeliveryFormDialog({
             id: item.id,
             materialName: item.materialName,
             materialId: item.materialId,
+            poItemId: item.poItemId || null,
             materialDescription: item.materialDescription,
             arrivalQuantity: item.arrivalQuantity,
+            dnQuantity: item.dnQuantity || item.arrivalQuantity,
+            discrepancyType: item.discrepancyType || null,
+            discrepancyNotes: item.discrepancyNotes || null,
             unit: item.unit,
           }))
         };
@@ -295,6 +307,15 @@ export function DeliveryFormDialog({
     onSuccess: () => {
       const supplierId = form.getValues("supplierId");
       queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "deliveries"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "stock-balances"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "stock-movements"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "stock-insights"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "stock-activity"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "low-stock"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "purchase-orders"] });
+      if (delivery?.purchaseOrderId) {
+        queryClient.invalidateQueries({ queryKey: ["/api/purchase-orders", delivery.purchaseOrderId] });
+      }
       queryClient.invalidateQueries({ queryKey: ["/api/projects", projectId, "form-settings"] });
       queryClient.invalidateQueries({ queryKey: ["/api/suppliers", { projectId }] });
       queryClient.invalidateQueries({ queryKey: ["/api/materials", { projectId }] });
@@ -307,14 +328,26 @@ export function DeliveryFormDialog({
       queryClient.invalidateQueries({ queryKey: ["/api/requests"] });
       toast({
         title: "Success",
-        description: delivery ? "Delivery updated successfully" : "New delivery recorded successfully",
+        description: delivery
+          ? "تم تحديث التوريد ومزامنة المخزون وأمر الشراء بنجاح"
+          : "New delivery recorded successfully",
       });
       onOpenChange(false);
     },
     onError: (error: Error) => {
+      let msg = error.message;
+      const match = msg.match(/^\d+:\s*(\{.*\})$/);
+      if (match) {
+        try {
+          const parsed = JSON.parse(match[1]);
+          msg = parsed.details || parsed.error || msg;
+        } catch {
+          // keep original message
+        }
+      }
       toast({
-        title: "Error",
-        description: error.message,
+        title: "تعذّر حفظ التوريد",
+        description: msg,
         variant: "destructive",
       });
     },
@@ -400,6 +433,15 @@ export function DeliveryFormDialog({
             <Form {...form}>
               <form onSubmit={form.handleSubmit(onSubmit)} className="p-8 space-y-10">
 
+                {delivery?.purchaseOrderId && (
+                  <div className="rounded-2xl border border-primary/25 bg-primary/5 px-5 py-3.5 flex items-start gap-3 text-xs">
+                    <AlertCircle className="w-4 h-4 text-primary shrink-0 mt-0.5" />
+                    <p className="text-foreground/85 leading-relaxed">
+                      هذا التوريد مرتبط بأمر شراء. تعديل الكميات سيُعيد تلقائيًا مزامنة رصيد المستودع والكميات المستلمة وحالة أمر الشراء (ولا يمكن تخفيض الكمية بما يجعل الرصيد سالبًا).
+                    </p>
+                  </div>
+                )}
+
                 {/* Basic Info Section */}
                 <div className="grid grid-cols-1 lg:grid-cols-4 gap-6 bg-white dark:bg-muted/10 p-8 rounded-[2rem] shadow-sm border border-white dark:border-muted/20">
                   {delivery && (
@@ -447,8 +489,10 @@ export function DeliveryFormDialog({
                           <PopoverTrigger asChild>
                             <FormControl>
                               <Button
+                                type="button"
                                 variant="outline"
                                 role="combobox"
+                                disabled={Boolean(delivery?.purchaseOrderId)}
                                 className={cn(
                                   "w-full bg-muted/20 border-none h-11 rounded-2xl text-sm justify-between font-bold px-4 hover:bg-muted/30 transition-colors",
                                   !form.watch("supplier") && "text-muted-foreground font-normal"
@@ -582,7 +626,8 @@ export function DeliveryFormDialog({
                   </div>
                 </div>
 
-                {/* Add Material Area */}
+                {/* Add Material Area — hidden when editing a PO-linked receipt so only PO lines stay linked */}
+                {!delivery?.purchaseOrderId && (
                 <div className="space-y-6">
                   <div className="flex items-center gap-4">
                     <div className="w-10 h-1 bg-primary rounded-full" />
@@ -720,6 +765,7 @@ export function DeliveryFormDialog({
                     </div>
                   </div>
                 </div>
+                )}
 
                 {/* Staged Materials Table */}
                 <div className="space-y-6">
@@ -765,13 +811,19 @@ export function DeliveryFormDialog({
                                 <div className="flex flex-col">
                                   {delivery ? (
                                     <div className="space-y-1.5">
-                                      <FormField
-                                        control={form.control}
-                                        name={`items.${index}.materialName`}
-                                        render={({ field }) => (
-                                          <Input {...field} className="h-7 text-sm font-black border-none bg-transparent hover:bg-white dark:hover:bg-background focus:bg-white dark:focus:bg-background px-2 rounded-lg transition-all" />
-                                        )}
-                                      />
+                                      {delivery.purchaseOrderId ? (
+                                        <span className="font-black text-sm text-foreground px-2 block">
+                                          {form.getValues(`items.${index}.materialName`)}
+                                        </span>
+                                      ) : (
+                                        <FormField
+                                          control={form.control}
+                                          name={`items.${index}.materialName`}
+                                          render={({ field }) => (
+                                            <Input {...field} className="h-7 text-sm font-black border-none bg-transparent hover:bg-white dark:hover:bg-background focus:bg-white dark:focus:bg-background px-2 rounded-lg transition-all" />
+                                          )}
+                                        />
+                                      )}
                                       <FormField
                                         control={form.control}
                                         name={`items.${index}.materialDescription`}
@@ -799,9 +851,55 @@ export function DeliveryFormDialog({
                               </TableCell>
                               <TableCell className="text-center">
                                 <div className="flex flex-col items-center gap-1">
-                                  <span className="font-black text-sm text-primary tabular-nums">
-                                    {form.getValues(`items.${index}.arrivalQuantity`)}
-                                  </span>
+                                  {delivery ? (
+                                    <div className="space-y-1.5">
+                                      <FormField
+                                        control={form.control}
+                                        name={`items.${index}.arrivalQuantity`}
+                                        render={({ field }) => (
+                                          <Input
+                                            {...field}
+                                            type="number"
+                                            min="0"
+                                            step="0.01"
+                                            inputMode="decimal"
+                                            onChange={(e) => {
+                                              const prevActual = form.getValues(`items.${index}.arrivalQuantity`);
+                                              const prevDn = form.getValues(`items.${index}.dnQuantity`);
+                                              field.onChange(e);
+                                              // Keep DN quantity synced when editing a non-discrepant line so
+                                              // fixing a typo doesn't accidentally create an unexplained variance.
+                                              if (!prevDn || Number(prevDn) === Number(prevActual)) {
+                                                form.setValue(`items.${index}.dnQuantity`, e.target.value);
+                                              }
+                                            }}
+                                            className="h-9 w-24 text-center font-black text-sm text-primary tabular-nums rounded-xl bg-muted/30 border-border/50"
+                                          />
+                                        )}
+                                      />
+                                      {form.watch(`items.${index}.dnQuantity`) &&
+                                        Math.abs(
+                                          Number(form.watch(`items.${index}.arrivalQuantity`) || 0) -
+                                            Number(form.watch(`items.${index}.dnQuantity`) || 0)
+                                        ) > 0.0001 && (
+                                          <div className="flex items-center gap-1 text-[10px] text-amber-700 dark:text-amber-400 font-bold">
+                                            <span>إيصال:</span>
+                                            <Input
+                                              type="number"
+                                              min="0"
+                                              step="0.01"
+                                              value={form.watch(`items.${index}.dnQuantity`) ?? ""}
+                                              onChange={(e) => form.setValue(`items.${index}.dnQuantity`, e.target.value)}
+                                              className="h-6 w-16 text-center text-[10px] px-1 rounded-md border-amber-400"
+                                            />
+                                          </div>
+                                        )}
+                                    </div>
+                                  ) : (
+                                    <span className="font-black text-sm text-primary tabular-nums">
+                                      {form.getValues(`items.${index}.arrivalQuantity`)}
+                                    </span>
+                                  )}
                                   <span className="text-[9px] font-black uppercase tracking-widest text-muted-foreground/60">
                                     {form.getValues(`items.${index}.unit`)}
                                   </span>

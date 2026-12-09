@@ -70,8 +70,8 @@ import {
   type PoItem, type InsertPoItem, type UpdatePoItem,
   warehouses, stockMovements, stockTransfers, stockTransferItems,
   materialIssues, materialIssueItems, inventoryApproverPositions, projectSubcontractors, subcontractorContracts,
-  projectWorkflowAssignments,
-  STOCK_IN_TYPES, stockDirection, normalizeUnit,
+  projectWorkflowAssignments, paymentBillRequests, paymentOrders,
+  STOCK_IN_TYPES, stockDirection, normalizeUnit, DISCREPANCY_TYPES,
   type Warehouse, type InsertWarehouse, type UpdateWarehouse,
   type StockMovement, type InsertStockMovement,
   type StockBalance, type StockInsight, type StockActivity, type ProcurementInsights, type StockMovementFilters, type EnrichedStockMovement,
@@ -81,10 +81,10 @@ import {
   type StockTransferItem, type InsertStockTransferItem,
   type InventoryApproverPosition, type InsertInventoryApproverPosition,
   type CreatePoReceiptInput, type CreateMaterialIssue, type CreateManualStockMovement,
-  type CreateStockTransfer
+  type CreateStockTransfer, type ResolveDeliveryDiscrepancyInput
 } from "@shared/schema";
 import { db } from "./db";
-import { eq, lt, lte, gte, and, or, isNull, isNotNull, max, sql, desc, inArray, not } from "drizzle-orm";
+import { eq, ne, lt, lte, gte, and, or, isNull, isNotNull, max, sql, desc, inArray, not } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { recordAuditEvent } from "./audit-service";
 
@@ -231,10 +231,12 @@ export interface IStorage {
 
   // Deliveries
   getDelivery(id: string): Promise<Delivery | undefined>;
-  getDeliveriesByProject(projectId: string): Promise<(Delivery & { items: DeliveryItem[], attachment?: Document | null, linkedRequestId?: string | null, linkedRequestNumber?: string | null })[]>;
+  getDeliveriesByProject(projectId: string): Promise<(Delivery & { items: DeliveryItem[], attachment?: Document | null, evidenceAttachment?: Document | null, resolutionAttachment?: Document | null, linkedRequestId?: string | null, linkedRequestNumber?: string | null, supplierName?: string | null, supplierLogo?: string | null, cancelledByName?: string | null, discrepancyResolvedByName?: string | null, purchaseOrderNumber?: string | null })[]>;
   getDeliveryItems(deliveryId: string): Promise<DeliveryItem[]>;
   createDeliveryWithItems(delivery: InsertDelivery, items: Omit<InsertDeliveryItem, "deliveryId">[]): Promise<Delivery & { items: DeliveryItem[] }>;
-  updateDeliveryWithItems(id: string, delivery: UpdateDelivery, items: (Omit<InsertDeliveryItem, "deliveryId"> & { id?: string })[]): Promise<Delivery & { items: DeliveryItem[] }>;
+  updateDeliveryWithItems(id: string, delivery: UpdateDelivery, items: (Omit<InsertDeliveryItem, "deliveryId"> & { id?: string })[], performedBy?: string | null): Promise<Delivery & { items: DeliveryItem[] }>;
+  cancelDelivery(id: string, userId: string, reason: string): Promise<{ delivery: Delivery; purchaseOrderId: string | null; purchaseOrderStatus: string | null }>;
+  resolveDeliveryDiscrepancy(id: string, userId: string, input: ResolveDeliveryDiscrepancyInput): Promise<Delivery>;
   deleteDelivery(id: string): Promise<void>;
   deleteDeliveryItem(id: string): Promise<void>;
 
@@ -792,10 +794,12 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createTask(insertTask: InsertTask): Promise<Task> {
-    // Verify project exists
-    const projectExists = await this.getProject(insertTask.projectId);
-    if (!projectExists) {
-      throw new Error("Project not found");
+    // Verify project exists only when projectId is provided (nullable for personal tasks)
+    if (insertTask.projectId) {
+      const projectExists = await this.getProject(insertTask.projectId);
+      if (!projectExists) {
+        throw new Error("Project not found");
+      }
     }
 
     // Verify assignee exists if provided
@@ -806,9 +810,15 @@ export class DatabaseStorage implements IStorage {
       }
     }
 
+    const now = new Date();
+    const isCompleted = insertTask.status === "completed";
     const [task] = await db
       .insert(tasks)
-      .values(insertTask)
+      .values({
+        ...insertTask,
+        completedAt: isCompleted ? (insertTask.completedAt ?? now) : insertTask.completedAt,
+        updatedAt: now,
+      })
       .returning();
     return task;
   }
@@ -820,7 +830,7 @@ export class DatabaseStorage implements IStorage {
       throw new Error("Task not found");
     }
 
-    // If updating projectId, verify new project exists
+    // If updating projectId to a non-null ID, verify new project exists
     if (updateData.projectId) {
       const projectExists = await this.getProject(updateData.projectId);
       if (!projectExists) {
@@ -836,9 +846,22 @@ export class DatabaseStorage implements IStorage {
       }
     }
 
+    const now = new Date();
+    const patch: Record<string, unknown> = {
+      ...updateData,
+      updatedAt: now,
+    };
+    if (updateData.status === "completed" && existingTask.status !== "completed") {
+      patch.completedAt = updateData.completedAt ?? now;
+      patch.progressPercent = 100;
+    } else if (updateData.status && updateData.status !== "completed" && existingTask.status === "completed") {
+      patch.completedAt = null;
+      patch.completedBy = null;
+    }
+
     const [task] = await db
       .update(tasks)
-      .set(updateData)
+      .set(patch as UpdateTask)
       .where(eq(tasks.id, id))
       .returning();
     return task;
@@ -1765,19 +1788,35 @@ export class DatabaseStorage implements IStorage {
     return delivery || undefined;
   }
 
-  async getDeliveriesByProject(projectId: string): Promise<(Delivery & { items: DeliveryItem[], attachment?: Document | null, linkedRequestId?: string | null, linkedRequestNumber?: string | null, supplierName?: string | null, supplierLogo?: string | null })[]> {
+  async getDeliveriesByProject(projectId: string): Promise<(Delivery & { items: DeliveryItem[], attachment?: Document | null, evidenceAttachment?: Document | null, resolutionAttachment?: Document | null, linkedRequestId?: string | null, linkedRequestNumber?: string | null, supplierName?: string | null, supplierLogo?: string | null, cancelledByName?: string | null, discrepancyResolvedByName?: string | null, purchaseOrderNumber?: string | null })[]> {
+    const cancelledByUser = alias(users, "cancelled_by_user");
+    const resolvedByUser = alias(users, "discrepancy_resolved_by_user");
+    const evidenceDoc = alias(documents, "discrepancy_evidence_doc");
+    const resolutionDoc = alias(documents, "discrepancy_resolution_doc");
     const results = await db
       .select({
         delivery: deliveries,
         attachment: documents,
+        evidenceAttachment: evidenceDoc,
+        resolutionAttachment: resolutionDoc,
         requestId: requestRevisions.requestId,
         requestNumber: requests.requestNumber,
         supplierName: suppliers.supplierName,
         supplierLogo: suppliers.logoUrl,
+        cancelledByFullName: cancelledByUser.fullName,
+        cancelledByUsername: cancelledByUser.username,
+        resolvedByFullName: resolvedByUser.fullName,
+        resolvedByUsername: resolvedByUser.username,
+        purchaseOrderNumber: purchaseOrders.poNumber,
       })
       .from(deliveries)
       .leftJoin(documents, eq(deliveries.deliveryNoteId, documents.id))
+      .leftJoin(evidenceDoc, eq(deliveries.discrepancyEvidenceId, evidenceDoc.id))
+      .leftJoin(resolutionDoc, eq(deliveries.discrepancyResolutionDocId, resolutionDoc.id))
       .leftJoin(suppliers, eq(deliveries.supplierId, suppliers.id))
+      .leftJoin(cancelledByUser, eq(deliveries.cancelledBy, cancelledByUser.id))
+      .leftJoin(resolvedByUser, eq(deliveries.discrepancyResolvedBy, resolvedByUser.id))
+      .leftJoin(purchaseOrders, eq(deliveries.purchaseOrderId, purchaseOrders.id))
       .leftJoin(requestDeliveries, eq(deliveries.id, requestDeliveries.deliveryId))
       .leftJoin(requestRevisions, eq(requestDeliveries.revisionId, requestRevisions.id))
       .leftJoin(requests, eq(requestRevisions.requestId, requests.id))
@@ -1792,7 +1831,7 @@ export class DatabaseStorage implements IStorage {
 
     // Use a Map to handle the join results which might have duplicates if a delivery is linked to multiple revisions
     // (though our logic should prevent multiple requests, a single request might have multiple revisions)
-    const deliveryMap = new Map<string, Delivery & { items: DeliveryItem[], attachment?: Document | null, linkedRequestId?: string | null, linkedRequestNumber?: string | null, supplierName?: string | null, supplierLogo?: string | null }>();
+    const deliveryMap = new Map<string, Delivery & { items: DeliveryItem[], attachment?: Document | null, evidenceAttachment?: Document | null, resolutionAttachment?: Document | null, linkedRequestId?: string | null, linkedRequestNumber?: string | null, supplierName?: string | null, supplierLogo?: string | null, cancelledByName?: string | null, discrepancyResolvedByName?: string | null, purchaseOrderNumber?: string | null }>();
 
     results.forEach(r => {
       const existing = deliveryMap.get(r.delivery.id);
@@ -1800,10 +1839,15 @@ export class DatabaseStorage implements IStorage {
         deliveryMap.set(r.delivery.id, {
           ...r.delivery,
           attachment: r.attachment,
+          evidenceAttachment: r.evidenceAttachment,
+          resolutionAttachment: r.resolutionAttachment,
           linkedRequestId: r.requestId,
           linkedRequestNumber: r.requestNumber,
           supplierName: r.supplierName,
           supplierLogo: r.supplierLogo,
+          cancelledByName: r.cancelledByFullName || r.cancelledByUsername || null,
+          discrepancyResolvedByName: r.resolvedByFullName || r.resolvedByUsername || null,
+          purchaseOrderNumber: r.purchaseOrderNumber ?? null,
           items: allItems.filter(item => item.deliveryId === r.delivery.id)
         });
       } else if (r.requestId && !existing.linkedRequestId) {
@@ -1854,6 +1898,7 @@ export class DatabaseStorage implements IStorage {
       // what produced the fragmented balances ("tiles" / "Tiles" as separate materials),
       // and silently gave each new material category "General" and minStockLevel 0.
       const finalItems = [];
+      let hasDiscrepancy = false;
       for (const item of items) {
         if (!item.materialId) {
           throw new Error(
@@ -1872,6 +1917,29 @@ export class DatabaseStorage implements IStorage {
           );
         }
 
+        const actualQty = parseFloat(String(item.arrivalQuantity ?? "0"));
+        const rawDn = (item as any).dnQuantity;
+        const dnQty = rawDn != null && String(rawDn).trim() !== "" ? parseFloat(String(rawDn)) : actualQty;
+        if (!Number.isFinite(actualQty) || actualQty < 0 || !Number.isFinite(dnQty) || dnQty < 0 || (actualQty <= 0 && dnQty <= 0)) {
+          throw new Error(`يجب إدخال كمية صحيحة للمادة "${material.materialName}".`);
+        }
+        const hasVariance = Math.abs(actualQty - dnQty) > 0.0001;
+        let discrepancyType: string | null = null;
+        let discrepancyNotes: string | null = null;
+        if (hasVariance) {
+          hasDiscrepancy = true;
+          const rawType = (item as any).discrepancyType;
+          const rawNotes = String((item as any).discrepancyNotes ?? "").trim();
+          if (!rawType || !(DISCREPANCY_TYPES as readonly string[]).includes(rawType)) {
+            throw new Error(`يجب تحديد نوع فرق الاستلام للمادة "${material.materialName}".`);
+          }
+          if (!rawNotes) {
+            throw new Error(`يجب كتابة سبب فرق الاستلام للمادة "${material.materialName}".`);
+          }
+          discrepancyType = rawType;
+          discrepancyNotes = rawNotes;
+        }
+
         // Keep the supplier/material link: it feeds price history and supplier lookups.
         const [existingLink] = await tx
           .select()
@@ -1884,7 +1952,24 @@ export class DatabaseStorage implements IStorage {
           });
         }
 
-        finalItems.push({ ...item, deliveryId: newDelivery.id, materialId: item.materialId });
+        finalItems.push({
+          ...item,
+          deliveryId: newDelivery.id,
+          materialId: item.materialId,
+          arrivalQuantity: actualQty.toFixed(2),
+          dnQuantity: dnQty.toFixed(2),
+          discrepancyType,
+          discrepancyNotes,
+        });
+      }
+
+      if (hasDiscrepancy) {
+        await tx
+          .update(deliveries)
+          .set({ hasDiscrepancy: true, discrepancyStatus: "open" })
+          .where(eq(deliveries.id, newDelivery.id));
+        newDelivery.hasDiscrepancy = true;
+        newDelivery.discrepancyStatus = "open";
       }
 
       if (finalItems.length === 0) {
@@ -1895,9 +1980,10 @@ export class DatabaseStorage implements IStorage {
 
       // Post the arrival to the stock ledger in the same transaction, so a receipt
       // recorded here moves stock exactly as a purchase-order receipt does.
-      if (newDelivery.warehouseId) {
+      const positiveItems = newItems.filter((it) => parseFloat(it.arrivalQuantity ?? "0") > 0);
+      if (newDelivery.warehouseId && positiveItems.length > 0) {
         await tx.insert(stockMovements).values(
-          newItems.map((it) => ({
+          positiveItems.map((it) => ({
             projectId: newDelivery.projectId,
             warehouseId: newDelivery.warehouseId!,
             materialId: it.materialId!,
@@ -1917,11 +2003,26 @@ export class DatabaseStorage implements IStorage {
     });
   }
 
-  async updateDelivery(id: string, updateData: UpdateDelivery): Promise<Delivery> {
-    // Check if this delivery is linked to any request revision
-    const linkedRequests = await db
+  private async assertDeliveryMutable(tx: any, id: string, mode: "edit" | "cancel"): Promise<Delivery> {
+    const [delivery] = await tx
+      .select()
+      .from(deliveries)
+      .where(eq(deliveries.id, id))
+      .for("update");
+    if (!delivery) throw new Error("التوريد غير موجود");
+
+    if (delivery.status === "cancelled") {
+      throw new Error(
+        mode === "cancel"
+          ? "لا يمكن إلغاء هذا التوريد لأنه ملغي بالفعل."
+          : "لا يمكن تعديل توريد ملغي."
+      );
+    }
+
+    const linkedRequests = await tx
       .select({
         requestNumber: requests.requestNumber,
+        currentStatus: requests.currentStatus,
         approvalStatusCode: requestRevisions.approvalStatusCode,
       })
       .from(requestDeliveries)
@@ -1929,81 +2030,337 @@ export class DatabaseStorage implements IStorage {
       .innerJoin(requests, eq(requestRevisions.requestId, requests.id))
       .where(eq(requestDeliveries.deliveryId, id));
 
-    const finalApprovals = linkedRequests.filter(r => r.approvalStatusCode === 'A' || r.approvalStatusCode === 'B');
-    if (finalApprovals.length > 0) {
-      const requestNumbers = Array.from(new Set(finalApprovals.map(r => r.requestNumber))).join(", ");
-      throw new Error(`Cannot update delivery: It has already received final approval (Code A or B) in request(s): ${requestNumbers}. Records cannot be modified after final approval.`);
+    if (mode === "cancel" && linkedRequests.length > 0) {
+      const requestNumbers = Array.from(new Set(linkedRequests.map((r: any) => r.requestNumber))).join(", ");
+      throw new Error(
+        `لا يمكن إلغاء التوريد لارتباطه بطلب فحص مواد (MIR): ${requestNumbers}. أزل الربط من طلب الفحص أولًا.`
+      );
     }
 
-    const [delivery] = await db
-      .update(deliveries)
-      .set(updateData as any)
-      .where(eq(deliveries.id, id))
-      .returning();
-    if (!delivery) throw new Error("Delivery not found");
+    if (mode === "edit") {
+      const finalApprovals = linkedRequests.filter(
+        (r: any) =>
+          r.approvalStatusCode === "A" ||
+          r.approvalStatusCode === "B" ||
+          r.currentStatus?.toLowerCase().includes("approved") ||
+          r.currentStatus?.toLowerCase().includes("closed")
+      );
+      if (finalApprovals.length > 0) {
+        const requestNumbers = Array.from(new Set(finalApprovals.map((r: any) => r.requestNumber))).join(", ");
+        throw new Error(
+          `لا يمكن تعديل التوريد بعد حصوله على الاعتماد النهائي (Code A أو B) في طلب الفحص: ${requestNumbers}.`
+        );
+      }
+    }
+
+    const [activeBills, activeOrders] = await Promise.all([
+      tx
+        .select({ ref: paymentBillRequests.requestNo })
+        .from(paymentBillRequests)
+        .where(
+          and(
+            eq(paymentBillRequests.sourceType, "delivery"),
+            eq(paymentBillRequests.sourceId, id),
+            ne(paymentBillRequests.status, "cancelled")
+          )
+        ),
+      tx
+        .select({ ref: paymentOrders.orderNo })
+        .from(paymentOrders)
+        .where(
+          and(
+            eq(paymentOrders.sourceType, "delivery"),
+            eq(paymentOrders.sourceId, id),
+            not(inArray(paymentOrders.status, ["cancelled", "rejected"]))
+          )
+        ),
+    ]);
+
+    const paymentRefs = [
+      ...activeBills.map((b: any) => b.ref),
+      ...activeOrders.map((o: any) => o.ref),
+    ].filter(Boolean);
+
+    if (paymentRefs.length > 0) {
+      throw new Error(
+        `لا يمكن ${mode === "cancel" ? "إلغاء" : "تعديل"} التوريد لوجود طلب فاتورة أو أمر دفع فعّال مرتبط به (${paymentRefs.join(", ")}). ألغِ المستند المالي أولًا.`
+      );
+    }
+
     return delivery;
   }
 
-  async updateDeliveryWithItems(id: string, updateData: UpdateDelivery, items: (Omit<InsertDeliveryItem, "deliveryId"> & { id?: string })[]): Promise<Delivery & { items: DeliveryItem[] }> {
-    return await db.transaction(async (tx) => {
-      // Check if this delivery is linked to any request revision
-      const linkedRequests = await tx
-        .select({
-          requestNumber: requests.requestNumber,
-          approvalStatusCode: requestRevisions.approvalStatusCode,
-        })
-        .from(requestDeliveries)
-        .innerJoin(requestRevisions, eq(requestDeliveries.revisionId, requestRevisions.id))
-        .innerJoin(requests, eq(requestRevisions.requestId, requests.id))
-        .where(eq(requestDeliveries.deliveryId, id));
+  private async assertNoNegativeStock(
+    tx: any,
+    warehouseId: string,
+    deductionsByMaterial: Map<string, number>
+  ): Promise<void> {
+    const materialIds = Array.from(deductionsByMaterial.entries())
+      .filter(([, qty]) => qty > 0.0001)
+      .map(([materialId]) => materialId)
+      .sort();
+    if (materialIds.length === 0) return;
 
-      const finalApprovals = linkedRequests.filter(r => r.approvalStatusCode === 'A' || r.approvalStatusCode === 'B');
-      if (finalApprovals.length > 0) {
-        const requestNumbers = Array.from(new Set(finalApprovals.map(r => r.requestNumber))).join(", ");
-        throw new Error(`Cannot update delivery: It has already received final approval (Code A or B) in request(s): ${requestNumbers}. Records cannot be modified after final approval.`);
+    // Lock materials in deterministic order so concurrent issues/transfers cannot race
+    // against this reversal or reduction.
+    const lockedMaterials = await tx
+      .select({ id: materials.id, name: materials.materialName })
+      .from(materials)
+      .where(inArray(materials.id, materialIds))
+      .for("update");
+    const nameMap = new Map<string, string>(lockedMaterials.map((m: any) => [m.id, m.name]));
+
+    const inTypes = STOCK_IN_TYPES as readonly string[];
+    const rows = await tx
+      .select({
+        materialId: stockMovements.materialId,
+        balance: sql<string>`COALESCE(SUM(CASE WHEN ${stockMovements.movementType} IN ${inTypes} THEN ${stockMovements.quantity} ELSE -${stockMovements.quantity} END), 0)`,
+      })
+      .from(stockMovements)
+      .where(
+        and(
+          eq(stockMovements.warehouseId, warehouseId),
+          inArray(stockMovements.materialId, materialIds)
+        )
+      )
+      .groupBy(stockMovements.materialId);
+
+    const balanceMap = new Map<string, number>(
+      rows.map((r: any) => [r.materialId, parseFloat(r.balance ?? "0")])
+    );
+
+    for (const materialId of materialIds) {
+      const deduct = deductionsByMaterial.get(materialId) ?? 0;
+      const available = balanceMap.get(materialId) ?? 0;
+      if (available + 0.0001 < deduct) {
+        const matName = nameMap.get(materialId) ?? materialId;
+        throw new Error(
+          `لا يمكن تنفيذ العملية لأنها ستجعل رصيد المادة "${matName}" سالبًا في المستودع (المتوفر الحالي: ${available.toFixed(2)}، المطلوب خصمه: ${deduct.toFixed(2)}).`
+        );
+      }
+    }
+  }
+
+  // Recomputes every line's receivedQuantity and the order's overall status from its
+  // active (non-cancelled) receipts so POs never drift from the warehouse ledger.
+  private async recomputePurchaseOrderReceipts(tx: any, purchaseOrderId: string): Promise<string | null> {
+    const [po] = await tx
+      .select()
+      .from(purchaseOrders)
+      .where(eq(purchaseOrders.id, purchaseOrderId))
+      .for("update");
+    if (!po || po.status === "draft" || po.status === "cancelled") {
+      return po?.status ?? null;
+    }
+
+    const orderLines = await tx
+      .select()
+      .from(poItems)
+      .where(eq(poItems.poId, po.id));
+
+    const summedRows = await tx
+      .select({
+        poItemId: deliveryItems.poItemId,
+        total: sql<string>`COALESCE(SUM(${deliveryItems.arrivalQuantity}), 0)`,
+      })
+      .from(deliveryItems)
+      .innerJoin(deliveries, eq(deliveryItems.deliveryId, deliveries.id))
+      .where(
+        and(
+          eq(deliveries.purchaseOrderId, po.id),
+          ne(deliveries.status, "cancelled"),
+          isNotNull(deliveryItems.poItemId)
+        )
+      )
+      .groupBy(deliveryItems.poItemId);
+
+    const receivedByLine = new Map<string, number>(
+      summedRows.map((r: any) => [r.poItemId, parseFloat(r.total ?? "0")])
+    );
+
+    let allReceived = orderLines.length > 0;
+    let anyReceived = false;
+
+    for (const line of orderLines) {
+      const newReceived = receivedByLine.get(line.id) ?? 0;
+      const ordered = parseFloat(line.quantity ?? "0");
+      if (newReceived < ordered) allReceived = false;
+      if (newReceived > 0) anyReceived = true;
+
+      const formatted = newReceived.toFixed(2);
+      if (line.receivedQuantity !== formatted) {
+        await tx
+          .update(poItems)
+          .set({ receivedQuantity: formatted })
+          .where(eq(poItems.id, line.id));
+      }
+    }
+
+    const nextStatus = allReceived
+      ? "completed"
+      : anyReceived
+        ? "partially_received"
+        : po.status === "issued"
+          ? "issued"
+          : "approved";
+
+    if (nextStatus !== po.status) {
+      await tx
+        .update(purchaseOrders)
+        .set({ status: nextStatus, updatedAt: new Date() })
+        .where(eq(purchaseOrders.id, po.id));
+    }
+
+    return nextStatus;
+  }
+
+  async updateDelivery(id: string, updateData: UpdateDelivery): Promise<Delivery> {
+    return await db.transaction(async (tx) => {
+      const existing = await this.assertDeliveryMutable(tx, id, "edit");
+
+      const {
+        status: _status,
+        cancelledBy: _cancelledBy,
+        cancelledAt: _cancelledAt,
+        cancellationReason: _cancellationReason,
+        purchaseOrderId: _poId,
+        receiptSource: _source,
+        projectId: _projectId,
+        ...safeHeader
+      } = updateData as any;
+
+      if (existing.purchaseOrderId) {
+        delete safeHeader.supplierId;
+        delete safeHeader.supplier;
+        delete safeHeader.warehouseId;
+      }
+
+      const [delivery] = await tx
+        .update(deliveries)
+        .set(safeHeader)
+        .where(eq(deliveries.id, id))
+        .returning();
+      if (!delivery) throw new Error("التوريد غير موجود");
+
+      if (safeHeader.arrivalDate && safeHeader.arrivalDate !== existing.arrivalDate) {
+        await tx
+          .update(stockMovements)
+          .set({ movementDate: delivery.arrivalDate })
+          .where(
+            and(
+              eq(stockMovements.sourceType, "delivery"),
+              eq(stockMovements.sourceId, id),
+              eq(stockMovements.movementType, "in")
+            )
+          );
+      }
+
+      return delivery;
+    });
+  }
+
+  async updateDeliveryWithItems(
+    id: string,
+    updateData: UpdateDelivery,
+    items: (Omit<InsertDeliveryItem, "deliveryId"> & { id?: string })[],
+    performedBy?: string | null
+  ): Promise<Delivery & { items: DeliveryItem[] }> {
+    return await db.transaction(async (tx) => {
+      const existing = await this.assertDeliveryMutable(tx, id, "edit");
+
+      if (!Array.isArray(items) || items.length === 0) {
+        throw new Error("يجب أن يحتوي التوريد على مادة واحدة على الأقل. لإلغاء التوريد بالكامل استخدم خيار إلغاء التوريد.");
+      }
+
+      const {
+        status: _status,
+        cancelledBy: _cancelledBy,
+        cancelledAt: _cancelledAt,
+        cancellationReason: _cancellationReason,
+        purchaseOrderId: _poId,
+        receiptSource: _source,
+        projectId: _projectId,
+        ...safeHeader
+      } = updateData as any;
+
+      if (existing.purchaseOrderId) {
+        safeHeader.supplierId = existing.supplierId;
+        safeHeader.supplier = existing.supplier;
+        safeHeader.warehouseId = existing.warehouseId;
       }
 
       // Supplier must come from the register; it is no longer created from a typed name.
-      const finalSupplierId = updateData.supplierId;
+      const finalSupplierId = safeHeader.supplierId ?? existing.supplierId;
       if (!finalSupplierId) {
         throw new Error("يجب اختيار المورد من سجل الموردين. لم يعد يُنشأ المورد تلقائيًا من الاسم المكتوب.");
       }
 
-      // 1. Update delivery header
-      const [updatedDelivery] = await tx
-        .update(deliveries)
-        .set({
-          ...updateData,
-          supplierId: finalSupplierId,
-        } as any)
-        .where(eq(deliveries.id, id))
-        .returning();
-
-      if (!updatedDelivery) throw new Error("Delivery not found");
-
-      // 2. Get current items to determine what to delete
+      const targetWarehouseId = safeHeader.warehouseId ?? existing.warehouseId;
       const currentItems = await tx.select().from(deliveryItems).where(eq(deliveryItems.deliveryId, id));
-      const newItemIds = items.filter(item => item.id).map(item => item.id as string);
-      const itemsToDelete = currentItems.filter(item => !newItemIds.includes(item.id));
+      const currentItemById = new Map(currentItems.map((it) => [it.id, it]));
 
-      // 3. Delete items
-      if (itemsToDelete.length > 0) {
-        await tx.delete(deliveryItems).where(inArray(deliveryItems.id, itemsToDelete.map(i => i.id)));
-      }
+      const orderLines = existing.purchaseOrderId
+        ? await tx.select().from(poItems).where(eq(poItems.poId, existing.purchaseOrderId))
+        : [];
+      const orderLineById = new Map(orderLines.map((l) => [l.id, l]));
 
-      // 4. Update or Insert items
-      const finalItems: DeliveryItem[] = [];
+      // Validate all incoming items before mutating anything.
+      const prepared: Array<{
+        existingId?: string;
+        materialName: string;
+        materialId: string;
+        materialDescription: string | null;
+        arrivalQuantity: string;
+        dnQuantity: string;
+        discrepancyType: string | null;
+        discrepancyNotes: string | null;
+        hasVariance: boolean;
+        unit: string;
+        poItemId: string | null;
+      }> = [];
+
       for (const item of items) {
+        const parsedQty = parseFloat(String(item.arrivalQuantity ?? ""));
+        const existingLine = item.id ? currentItemById.get(item.id) : undefined;
+        const incomingDn = (item as any).dnQuantity;
+        const parsedDn =
+          incomingDn !== undefined && incomingDn !== null && String(incomingDn).trim() !== ""
+            ? parseFloat(String(incomingDn))
+            : existingLine?.dnQuantity != null
+              ? parseFloat(String(existingLine.dnQuantity))
+              : parsedQty;
+
+        if (!Number.isFinite(parsedQty) || parsedQty < 0 || !Number.isFinite(parsedDn) || parsedDn < 0) {
+          throw new Error(`يجب أن تكون كميات المادة "${item.materialName}" أرقامًا صالحة غير سالبة.`);
+        }
+        if (parsedQty <= 0 && parsedDn <= 0) {
+          throw new Error(`يجب أن تكون الكمية الواصلة للمادة "${item.materialName}" أكبر من صفر.`);
+        }
+
+        const hasVariance = Math.abs(parsedQty - parsedDn) > 0.0001;
+        let discrepancyType: string | null = null;
+        let discrepancyNotes: string | null = null;
+        if (hasVariance) {
+          const rawType = (item as any).discrepancyType ?? existingLine?.discrepancyType ?? null;
+          const rawNotes = String((item as any).discrepancyNotes ?? existingLine?.discrepancyNotes ?? "").trim();
+          if (!rawType || !(DISCREPANCY_TYPES as readonly string[]).includes(rawType)) {
+            throw new Error(`يجب تحديد نوع فرق الاستلام للمادة "${item.materialName}".`);
+          }
+          if (!rawNotes) {
+            throw new Error(`يجب كتابة سبب فرق الاستلام للمادة "${item.materialName}".`);
+          }
+          discrepancyType = rawType;
+          discrepancyNotes = rawNotes;
+        }
+
         const finalMaterialId = item.materialId;
         if (!finalMaterialId) {
-          throw new Error(
-            `يجب ربط المادة "${item.materialName}" بالكتالوج أولًا`
-          );
+          throw new Error(`يجب ربط المادة "${item.materialName}" بالكتالوج أولًا`);
         }
 
         const [material] = await tx.select().from(materials).where(eq(materials.id, finalMaterialId));
         if (!material) throw new Error(`المادة "${item.materialName}" غير موجودة في الكتالوج`);
-        if (material.projectId !== updatedDelivery.projectId) {
+        if (material.projectId !== existing.projectId) {
           throw new Error(`المادة "${material.materialName}" لا تنتمي لهذا المشروع`);
         }
         if (material.unit && item.unit && normalizeUnit(material.unit) !== normalizeUnit(item.unit)) {
@@ -2012,32 +2369,156 @@ export class DatabaseStorage implements IStorage {
           );
         }
 
-        // Ensure material is linked to supplier
-        if (finalSupplierId && finalMaterialId) {
+        let resolvedPoItemId: string | null = null;
+
+        if (existing.purchaseOrderId) {
+          if (existingLine?.poItemId) {
+            const linkedOrderLine = orderLineById.get(existingLine.poItemId);
+            if (linkedOrderLine && linkedOrderLine.materialId && linkedOrderLine.materialId !== finalMaterialId) {
+              throw new Error(`لا يمكن تغيير المادة على بند توريد مرتبط بأمر شراء ("${material.materialName}").`);
+            }
+            resolvedPoItemId = existingLine.poItemId;
+          } else if ((item as any).poItemId) {
+            const candidate = orderLineById.get((item as any).poItemId);
+            if (!candidate) {
+              throw new Error("لا يمكن ربط البند لأنه غير مرتبط بأمر الشراء الخاص بهذا التوريد.");
+            }
+            if (candidate.materialId && candidate.materialId !== finalMaterialId) {
+              throw new Error(`لا يمكن حفظ البند: المادة "${material.materialName}" لا تطابق بند أمر الشراء المحدد.`);
+            }
+            resolvedPoItemId = candidate.id;
+          } else {
+            const matching = orderLines.filter((l) => l.materialId === finalMaterialId);
+            if (matching.length === 1) {
+              resolvedPoItemId = matching[0].id;
+            } else {
+              throw new Error(`لا يمكن إضافة المادة "${material.materialName}" لأنها غير محددة في أمر الشراء المرتبط بهذا التوريد.`);
+            }
+          }
+        }
+
+        prepared.push({
+          existingId: existingLine?.id,
+          materialName: item.materialName,
+          materialId: finalMaterialId,
+          materialDescription: item.materialDescription ?? null,
+          arrivalQuantity: parsedQty.toFixed(2),
+          dnQuantity: parsedDn.toFixed(2),
+          discrepancyType,
+          discrepancyNotes,
+          hasVariance,
+          unit: item.unit,
+          poItemId: resolvedPoItemId,
+        });
+      }
+
+      const nextHasDiscrepancy = prepared.some((p) => p.hasVariance);
+      const nextDiscrepancyStatus = !nextHasDiscrepancy
+        ? "none"
+        : existing.discrepancyStatus === "resolved"
+          ? "resolved"
+          : "open";
+
+      // Guard against negative warehouse stock before modifying the ledger.
+      const inTypes = STOCK_IN_TYPES as readonly string[];
+      const existingLedgerRows = await tx
+        .select({
+          warehouseId: stockMovements.warehouseId,
+          materialId: stockMovements.materialId,
+          net: sql<string>`COALESCE(SUM(CASE WHEN ${stockMovements.movementType} IN ${inTypes} THEN ${stockMovements.quantity} ELSE -${stockMovements.quantity} END), 0)`,
+        })
+        .from(stockMovements)
+        .where(and(eq(stockMovements.sourceType, "delivery"), eq(stockMovements.sourceId, id)))
+        .groupBy(stockMovements.warehouseId, stockMovements.materialId);
+
+      const newByWhMat = new Map<string, number>();
+      if (targetWarehouseId) {
+        for (const p of prepared) {
+          const key = `${targetWarehouseId}::${p.materialId}`;
+          newByWhMat.set(key, (newByWhMat.get(key) ?? 0) + parseFloat(p.arrivalQuantity));
+        }
+      }
+
+      const deductionsByWarehouse = new Map<string, Map<string, number>>();
+      for (const row of existingLedgerRows) {
+        const oldNet = parseFloat(row.net ?? "0");
+        if (oldNet <= 0.0001) continue;
+        const newQty = newByWhMat.get(`${row.warehouseId}::${row.materialId}`) ?? 0;
+        const reduction = oldNet - newQty;
+        if (reduction > 0.0001) {
+          if (!deductionsByWarehouse.has(row.warehouseId)) {
+            deductionsByWarehouse.set(row.warehouseId, new Map());
+          }
+          const map = deductionsByWarehouse.get(row.warehouseId)!;
+          map.set(row.materialId, (map.get(row.materialId) ?? 0) + reduction);
+        }
+      }
+      for (const [whId, matDeductions] of Array.from(deductionsByWarehouse.entries())) {
+        await this.assertNoNegativeStock(tx, whId, matDeductions);
+      }
+
+      // 1. Update delivery header
+      const [updatedDelivery] = await tx
+        .update(deliveries)
+        .set({
+          ...safeHeader,
+          supplierId: finalSupplierId,
+          hasDiscrepancy: nextHasDiscrepancy,
+          discrepancyStatus: nextDiscrepancyStatus,
+          ...(!nextHasDiscrepancy
+            ? {
+                discrepancyResolutionAction: null,
+                discrepancyResolutionNotes: null,
+                discrepancyResolutionDocId: null,
+                discrepancyResolvedBy: null,
+                discrepancyResolvedAt: null,
+              }
+            : {}),
+        })
+        .where(eq(deliveries.id, id))
+        .returning();
+
+      if (!updatedDelivery) throw new Error("التوريد غير موجود");
+
+      // 2. Delete removed items
+      const keptItemIds = prepared.map((p) => p.existingId).filter(Boolean) as string[];
+      const itemsToDelete = currentItems.filter((item) => !keptItemIds.includes(item.id));
+      if (itemsToDelete.length > 0) {
+        await tx.delete(deliveryItems).where(inArray(deliveryItems.id, itemsToDelete.map((i) => i.id)));
+      }
+
+      // 3. Update or Insert items (preserving poItemId & discrepancy fields)
+      const finalItems: DeliveryItem[] = [];
+      for (const p of prepared) {
+        if (finalSupplierId && p.materialId) {
           const [existingLink] = await tx
             .select()
             .from(materialSuppliers)
-            .where(and(eq(materialSuppliers.supplierId, finalSupplierId), eq(materialSuppliers.materialId, finalMaterialId)));
+            .where(and(eq(materialSuppliers.supplierId, finalSupplierId), eq(materialSuppliers.materialId, p.materialId)));
 
           if (!existingLink) {
             await tx.insert(materialSuppliers).values({
               supplierId: finalSupplierId,
-              materialId: finalMaterialId,
+              materialId: p.materialId,
             });
           }
         }
 
-        if (item.id) {
+        if (p.existingId) {
           const [updatedItem] = await tx
             .update(deliveryItems)
             .set({
-              materialName: item.materialName,
-              materialId: finalMaterialId,
-              materialDescription: item.materialDescription,
-              arrivalQuantity: item.arrivalQuantity,
-              unit: item.unit,
+              materialName: p.materialName,
+              materialId: p.materialId,
+              materialDescription: p.materialDescription,
+              arrivalQuantity: p.arrivalQuantity,
+              dnQuantity: p.dnQuantity,
+              discrepancyType: p.discrepancyType,
+              discrepancyNotes: p.discrepancyNotes,
+              unit: p.unit,
+              poItemId: p.poItemId,
             })
-            .where(eq(deliveryItems.id, item.id))
+            .where(eq(deliveryItems.id, p.existingId))
             .returning();
           finalItems.push(updatedItem);
         } else {
@@ -2045,27 +2526,30 @@ export class DatabaseStorage implements IStorage {
             .insert(deliveryItems)
             .values({
               deliveryId: id,
-              materialName: item.materialName,
-              materialId: finalMaterialId,
-              materialDescription: item.materialDescription,
-              arrivalQuantity: item.arrivalQuantity,
-              unit: item.unit,
+              materialName: p.materialName,
+              materialId: p.materialId,
+              materialDescription: p.materialDescription,
+              arrivalQuantity: p.arrivalQuantity,
+              dnQuantity: p.dnQuantity,
+              discrepancyType: p.discrepancyType,
+              discrepancyNotes: p.discrepancyNotes,
+              unit: p.unit,
+              poItemId: p.poItemId,
             } as any)
             .returning();
           finalItems.push(newItem);
         }
       }
 
-      // Re-sync the ledger from the delivery's current items. These movements are derived
-      // data, so delete-and-reinsert is safe here — and it must happen inside this
-      // transaction, or a failure would leave the ledger drifted from the delivery.
+      // 4. Re-sync the ledger from the delivery's current items inside this transaction.
       await tx
         .delete(stockMovements)
         .where(and(eq(stockMovements.sourceType, "delivery"), eq(stockMovements.sourceId, id)));
 
-      if (updatedDelivery.warehouseId && finalItems.length > 0) {
+      const positiveFinalItems = finalItems.filter((it) => parseFloat(it.arrivalQuantity ?? "0") > 0);
+      if (updatedDelivery.warehouseId && positiveFinalItems.length > 0) {
         await tx.insert(stockMovements).values(
-          finalItems.map((it) => ({
+          positiveFinalItems.map((it) => ({
             projectId: updatedDelivery.projectId,
             warehouseId: updatedDelivery.warehouseId!,
             materialId: it.materialId!,
@@ -2075,57 +2559,177 @@ export class DatabaseStorage implements IStorage {
             sourceType: "delivery" as const,
             sourceId: id,
             movementDate: updatedDelivery.arrivalDate,
-            performedBy: null,
+            performedBy: performedBy ?? null,
             notes: null,
           }))
         );
+      }
+
+      // 5. Recompute linked PO received quantities & status so PO stays in sync with stock.
+      if (updatedDelivery.purchaseOrderId) {
+        await this.recomputePurchaseOrderReceipts(tx, updatedDelivery.purchaseOrderId);
       }
 
       return { ...updatedDelivery, items: finalItems };
     });
   }
 
-  async updateDeliveryItem(id: string, updateData: UpdateDeliveryItem): Promise<DeliveryItem> {
-    const [item] = await db
-      .update(deliveryItems)
-      .set(updateData)
-      .where(eq(deliveryItems.id, id))
-      .returning();
-    if (!item) throw new Error("Delivery item not found");
-    return item;
-  }
-
-  async deleteDelivery(id: string): Promise<void> {
-    // Check if this delivery is linked to any request revision
-    // This prevents deleting deliveries that are part of an MIR or other request workflow
-    const linkedRequests = await db
-      .select({
-        requestId: requests.id,
-        requestNumber: requests.requestNumber,
-        approvalStatusCode: requestRevisions.approvalStatusCode,
-      })
-      .from(requestDeliveries)
-      .innerJoin(requestRevisions, eq(requestDeliveries.revisionId, requestRevisions.id))
-      .innerJoin(requests, eq(requestRevisions.requestId, requests.id))
-      .where(eq(requestDeliveries.deliveryId, id));
-
-    if (linkedRequests.length > 0) {
-      const requestNumbers = Array.from(new Set(linkedRequests.map(r => r.requestNumber))).join(", ");
-      throw new Error(`Cannot delete delivery: It is currently linked to MIR(s): ${requestNumbers}. You must remove the link from the MIR before you can delete this delivery record.`);
+  // Cancelling a delivery never deletes rows: it posts reversing stock movements so the
+  // ledger retains both the original receipt and its reversal, then recalculates the PO.
+  async cancelDelivery(
+    id: string,
+    userId: string,
+    reason: string
+  ): Promise<{ delivery: Delivery; purchaseOrderId: string | null; purchaseOrderStatus: string | null }> {
+    const trimmedReason = reason.trim();
+    if (!trimmedReason) {
+      throw new Error("سبب الإلغاء مطلوب.");
     }
 
-    // The ledger has no foreign key to deliveries (by design), so its rows must be removed
-    // here, in the same transaction, or the stock balance would keep counting a deleted receipt.
-    await db.transaction(async (tx) => {
-      await tx
-        .delete(stockMovements)
-        .where(and(eq(stockMovements.sourceType, "delivery"), eq(stockMovements.sourceId, id)));
-      await tx.delete(deliveries).where(eq(deliveries.id, id));
+    return await db.transaction(async (tx) => {
+      const delivery = await this.assertDeliveryMutable(tx, id, "cancel");
+
+      // Inspect net positive movements already posted for this delivery so reversals match
+      // the ledger exactly (and legacy receipts with no ledger rows do not over-deduct).
+      const inTypes = STOCK_IN_TYPES as readonly string[];
+      const postedRows = await tx
+        .select({
+          warehouseId: stockMovements.warehouseId,
+          materialId: stockMovements.materialId,
+          unit: max(stockMovements.unit),
+          net: sql<string>`COALESCE(SUM(CASE WHEN ${stockMovements.movementType} IN ${inTypes} THEN ${stockMovements.quantity} ELSE -${stockMovements.quantity} END), 0)`,
+        })
+        .from(stockMovements)
+        .where(and(eq(stockMovements.sourceType, "delivery"), eq(stockMovements.sourceId, id)))
+        .groupBy(stockMovements.warehouseId, stockMovements.materialId);
+
+      const deductionsByWarehouse = new Map<string, Map<string, number>>();
+      const reversalsToPost: Array<{
+        warehouseId: string;
+        materialId: string;
+        unit: string;
+        quantity: string;
+      }> = [];
+
+      for (const row of postedRows) {
+        const net = parseFloat(row.net ?? "0");
+        if (net <= 0.0001) continue;
+        if (!deductionsByWarehouse.has(row.warehouseId)) {
+          deductionsByWarehouse.set(row.warehouseId, new Map());
+        }
+        const map = deductionsByWarehouse.get(row.warehouseId)!;
+        map.set(row.materialId, (map.get(row.materialId) ?? 0) + net);
+        reversalsToPost.push({
+          warehouseId: row.warehouseId,
+          materialId: row.materialId,
+          unit: row.unit || "pcs",
+          quantity: net.toFixed(2),
+        });
+      }
+
+      for (const [whId, matDeductions] of Array.from(deductionsByWarehouse.entries())) {
+        await this.assertNoNegativeStock(tx, whId, matDeductions);
+      }
+
+      if (reversalsToPost.length > 0) {
+        const today = new Date().toISOString().split("T")[0];
+        await tx.insert(stockMovements).values(
+          reversalsToPost.map((rev) => ({
+            projectId: delivery.projectId,
+            warehouseId: rev.warehouseId,
+            materialId: rev.materialId,
+            movementType: "receipt_reversal" as const,
+            quantity: rev.quantity,
+            unit: rev.unit,
+            sourceType: "delivery" as const,
+            sourceId: delivery.id,
+            movementDate: today,
+            performedBy: userId,
+            notes: `إلغاء التوريد ${delivery.shipmentNumber}: ${trimmedReason}`,
+          }))
+        );
+      }
+
+      const [updatedDelivery] = await tx
+        .update(deliveries)
+        .set({
+          status: "cancelled",
+          cancelledBy: userId,
+          cancelledAt: new Date(),
+          cancellationReason: trimmedReason,
+        })
+        .where(eq(deliveries.id, id))
+        .returning();
+
+      let nextPoStatus: string | null = null;
+      if (delivery.purchaseOrderId) {
+        nextPoStatus = await this.recomputePurchaseOrderReceipts(tx, delivery.purchaseOrderId);
+      }
+
+      return {
+        delivery: updatedDelivery,
+        purchaseOrderId: delivery.purchaseOrderId ?? null,
+        purchaseOrderStatus: nextPoStatus,
+      };
     });
   }
 
-  async deleteDeliveryItem(id: string): Promise<void> {
-    await db.delete(deliveryItems).where(eq(deliveryItems.id, id));
+  // Closes an open warehouse receipt discrepancy with an explicit settlement action,
+  // written notes, and optional supporting document (credit note, correspondence, etc.).
+  async resolveDeliveryDiscrepancy(
+    id: string,
+    userId: string,
+    input: ResolveDeliveryDiscrepancyInput
+  ): Promise<Delivery> {
+    const trimmedNotes = input.resolutionNotes.trim();
+    if (!trimmedNotes) {
+      throw new Error("ملاحظات معالجة وإغلاق الفرق مطلوبة.");
+    }
+
+    return await db.transaction(async (tx) => {
+      const [delivery] = await tx
+        .select()
+        .from(deliveries)
+        .where(eq(deliveries.id, id))
+        .for("update");
+      if (!delivery) throw new Error("التوريد غير موجود");
+      if (delivery.status === "cancelled") {
+        throw new Error("لا يمكن إغلاق فرق استلام على توريد ملغي.");
+      }
+      if (!delivery.hasDiscrepancy) {
+        throw new Error("لا يمكن إغلاق فرق لأن هذا التوريد لا يحتوي على فروقات استلام.");
+      }
+      if (delivery.discrepancyStatus === "resolved") {
+        throw new Error("لا يمكن إغلاق فرق الاستلام لأنه مغلق بالفعل.");
+      }
+
+      const [updated] = await tx
+        .update(deliveries)
+        .set({
+          discrepancyStatus: "resolved",
+          discrepancyResolutionAction: input.resolutionAction,
+          discrepancyResolutionNotes: trimmedNotes,
+          discrepancyResolutionDocId: input.resolutionDocId ?? null,
+          discrepancyResolvedBy: userId,
+          discrepancyResolvedAt: new Date(),
+        })
+        .where(eq(deliveries.id, id))
+        .returning();
+
+      return updated;
+    });
+  }
+
+  async updateDeliveryItem(_id: string, _updateData: UpdateDeliveryItem): Promise<DeliveryItem> {
+    throw new Error("لا يمكن تعديل البند مباشرة؛ استخدم تحديث سجل التوريد الكامل للحفاظ على تزامن المخزون وأمر الشراء.");
+  }
+
+  async deleteDelivery(_id: string): Promise<void> {
+    throw new Error("لا يمكن حذف سجل التوريد نهائيًا؛ استخدم إلغاء التوريد لتوثيق الحركة العكسية والسبب.");
+  }
+
+  async deleteDeliveryItem(_id: string): Promise<void> {
+    throw new Error("لا يمكن حذف البند مباشرة؛ استخدم تحديث سجل التوريد الكامل أو إلغاء التوريد للحفاظ على تزامن المخزون وأمر الشراء.");
   }
 
   // Request Deliveries
@@ -2164,6 +2768,12 @@ export class DatabaseStorage implements IStorage {
     // Check if this delivery is already linked to a DIFFERENT request
     const [currentRevision] = await db.select().from(requestRevisions).where(eq(requestRevisions.id, data.revisionId));
     if (!currentRevision) throw new Error("Revision not found");
+
+    const [delivery] = await db.select().from(deliveries).where(eq(deliveries.id, data.deliveryId));
+    if (!delivery) throw new Error("التوريد غير موجود");
+    if (delivery.status === "cancelled") {
+      throw new Error("لا يمكن ربط توريد ملغي بطلب فحص مواد (MIR).");
+    }
 
     const existingLinks = await db
       .select({
@@ -2717,7 +3327,7 @@ export class DatabaseStorage implements IStorage {
     const arrivals = await db
       .select({ poId: deliveries.purchaseOrderId, last: max(deliveries.arrivalDate) })
       .from(deliveries)
-      .where(inArray(deliveries.purchaseOrderId, orderIds))
+      .where(and(inArray(deliveries.purchaseOrderId, orderIds), ne(deliveries.status, "cancelled")))
       .groupBy(deliveries.purchaseOrderId);
     const lastArrival = new Map(arrivals.map((a) => [a.poId, a.last]));
     const today = this.dateDaysAgo(0);
@@ -2808,12 +3418,19 @@ export class DatabaseStorage implements IStorage {
     return sql`not (${stockMovements.sourceType} = 'issue' and ${stockMovements.sourceId} in (select ${materialIssues.id} from ${materialIssues} where ${materialIssues.status} = 'cancelled'))`;
   }
 
+  // Same for cancelled deliveries: both the original arrival and its reversal stay in the
+  // ledger for auditability, but are excluded from activity counts and last-movement dates.
+  private notFromCancelledDelivery() {
+    return sql`not (${stockMovements.sourceType} = 'delivery' and ${stockMovements.sourceId} in (select ${deliveries.id} from ${deliveries} where ${deliveries.status} = 'cancelled'))`;
+  }
+
   async getStockActivity(projectId: string): Promise<StockActivity> {
     const windowStart = this.dateDaysAgo(30);
     const inWindow = and(
       eq(stockMovements.projectId, projectId),
       gte(stockMovements.movementDate, windowStart),
       this.notFromCancelledIssue(),
+      this.notFromCancelledDelivery(),
     );
 
     // A transfer moves stock between two warehouses of the same project: nothing came in or went out
@@ -2874,7 +3491,7 @@ export class DatabaseStorage implements IStorage {
         issued: sql<string>`coalesce(sum(case when ${stockMovements.movementType} = 'out' and ${stockMovements.movementDate} >= ${windowStart} and ${this.notFromCancelledIssue()} then ${stockMovements.quantity} else 0 end), 0)`,
       })
       .from(stockMovements)
-      .where(eq(stockMovements.projectId, projectId))
+      .where(and(eq(stockMovements.projectId, projectId), this.notFromCancelledDelivery()))
       .groupBy(stockMovements.materialId);
 
     // Newest order first, so the first line seen for a material carries its latest price
@@ -3204,6 +3821,7 @@ export class DatabaseStorage implements IStorage {
       .innerJoin(deliveries, eq(deliveryItems.deliveryId, deliveries.id))
       .where(and(
         eq(deliveries.supplierId, supplierId),
+        ne(deliveries.status, "cancelled"),
         rejectedIds.length > 0 ? not(inArray(deliveries.id, rejectedIds)) : undefined
       ))
       .groupBy(deliveryItems.materialId);
@@ -5622,15 +6240,29 @@ export class DatabaseStorage implements IStorage {
 
     // Receipts recorded against this order, newest first, each with the supplier's
     // delivery note document when one was attached.
+    const cancelledByUser = alias(users, "po_receipt_cancelled_by");
+    const resolvedByUser = alias(users, "po_receipt_resolved_by");
+    const evidenceDoc = alias(documents, "po_receipt_evidence_doc");
+    const resolutionDoc = alias(documents, "po_receipt_resolution_doc");
     const receipts = await db
       .select({
         delivery: deliveries,
         warehouseName: warehouses.name,
         noteDocument: documents,
+        evidenceDocument: evidenceDoc,
+        resolutionDocument: resolutionDoc,
+        cancelledByFullName: cancelledByUser.fullName,
+        cancelledByUsername: cancelledByUser.username,
+        resolvedByFullName: resolvedByUser.fullName,
+        resolvedByUsername: resolvedByUser.username,
       })
       .from(deliveries)
       .leftJoin(warehouses, eq(deliveries.warehouseId, warehouses.id))
       .leftJoin(documents, eq(deliveries.deliveryNoteId, documents.id))
+      .leftJoin(evidenceDoc, eq(deliveries.discrepancyEvidenceId, evidenceDoc.id))
+      .leftJoin(resolutionDoc, eq(deliveries.discrepancyResolutionDocId, resolutionDoc.id))
+      .leftJoin(cancelledByUser, eq(deliveries.cancelledBy, cancelledByUser.id))
+      .leftJoin(resolvedByUser, eq(deliveries.discrepancyResolvedBy, resolvedByUser.id))
       .where(eq(deliveries.purchaseOrderId, id))
       .orderBy(desc(deliveries.arrivalDate));
 
@@ -5722,6 +6354,8 @@ export class DatabaseStorage implements IStorage {
       receipts: receipts.map((r) => ({
         ...r.delivery,
         warehouseName: r.warehouseName,
+        cancelledByName: r.cancelledByFullName || r.cancelledByUsername || null,
+        discrepancyResolvedByName: r.resolvedByFullName || r.resolvedByUsername || null,
         noteDocument: r.noteDocument
           ? {
               id: r.noteDocument.id,
@@ -5729,6 +6363,24 @@ export class DatabaseStorage implements IStorage {
               fileName: r.noteDocument.fileName,
               fileUrl: r.noteDocument.fileUrl,
               type: r.noteDocument.type,
+            }
+          : null,
+        evidenceDocument: r.evidenceDocument
+          ? {
+              id: r.evidenceDocument.id,
+              name: r.evidenceDocument.name,
+              fileName: r.evidenceDocument.fileName,
+              fileUrl: r.evidenceDocument.fileUrl,
+              type: r.evidenceDocument.type,
+            }
+          : null,
+        resolutionDocument: r.resolutionDocument
+          ? {
+              id: r.resolutionDocument.id,
+              name: r.resolutionDocument.name,
+              fileName: r.resolutionDocument.fileName,
+              fileUrl: r.resolutionDocument.fileUrl,
+              type: r.resolutionDocument.type,
             }
           : null,
         items: receiptLines.filter((l) => l.deliveryId === r.delivery.id),
@@ -6374,7 +7026,11 @@ export class DatabaseStorage implements IStorage {
         throw new Error("المستودع لا ينتمي لمشروع أمر الشراء");
       }
 
-      const lines = input.lines.filter((l) => parseFloat(l.quantity) > 0);
+      const lines = input.lines.filter((l) => {
+        const actual = parseFloat(l.quantity ?? "0");
+        const dn = l.dnQuantity != null && l.dnQuantity !== "" ? parseFloat(l.dnQuantity) : actual;
+        return actual > 0 || dn > 0;
+      });
       if (lines.length === 0) throw new Error("يجب إدخال كمية مستلمة لبند واحد على الأقل");
 
       const orderLines = await tx.select().from(poItems).where(eq(poItems.poId, po.id));
@@ -6382,7 +7038,17 @@ export class DatabaseStorage implements IStorage {
 
       // Validate every line before writing anything, so a bad line cannot leave a
       // half-written receipt behind.
-      const prepared = [];
+      const prepared: Array<{
+        orderLine: PoItem;
+        material: Material;
+        actualQty: number;
+        dnQty: number;
+        hasVariance: boolean;
+        discrepancyType: string | null;
+        discrepancyNotes: string | null;
+        unit: string;
+        notes: string | null;
+      }> = [];
       for (const line of lines) {
         const orderLine = orderLineById.get(line.poItemId);
         if (!orderLine) throw new Error("بند الاستلام لا ينتمي لأمر الشراء");
@@ -6403,9 +7069,42 @@ export class DatabaseStorage implements IStorage {
           );
         }
 
-        prepared.push({ orderLine, material, quantity: line.quantity, notes: line.notes ?? null });
+        const actualQty = parseFloat(line.quantity ?? "0");
+        const dnQty = line.dnQuantity != null && line.dnQuantity !== "" ? parseFloat(line.dnQuantity) : actualQty;
+        if (!Number.isFinite(actualQty) || actualQty < 0 || !Number.isFinite(dnQty) || dnQty < 0) {
+          throw new Error(`يجب إدخال كميات صحيحة غير سالبة للمادة "${material.materialName}".`);
+        }
+
+        const hasVariance = Math.abs(actualQty - dnQty) > 0.0001;
+        let discrepancyType: string | null = null;
+        let discrepancyNotes: string | null = null;
+        if (hasVariance) {
+          const rawType = line.discrepancyType ?? null;
+          const rawNotes = String(line.discrepancyNotes ?? "").trim();
+          if (!rawType || !(DISCREPANCY_TYPES as readonly string[]).includes(rawType)) {
+            throw new Error(`يجب تحديد نوع فرق الاستلام للمادة "${material.materialName}".`);
+          }
+          if (!rawNotes) {
+            throw new Error(`يجب كتابة سبب فرق الاستلام للمادة "${material.materialName}".`);
+          }
+          discrepancyType = rawType;
+          discrepancyNotes = rawNotes;
+        }
+
+        prepared.push({
+          orderLine,
+          material,
+          actualQty,
+          dnQty,
+          hasVariance,
+          discrepancyType,
+          discrepancyNotes,
+          unit,
+          notes: line.notes ?? null,
+        });
       }
 
+      const hasDiscrepancy = prepared.some((p) => p.hasVariance);
       const shipmentNumber = input.shipmentNumber?.trim() || (await nextShipmentNumber(tx, po.projectId));
 
       const [receipt] = await tx
@@ -6418,15 +7117,28 @@ export class DatabaseStorage implements IStorage {
           supplierId: po.supplierId,
           arrivalDate: input.arrivalDate,
           deliveryNoteId: input.deliveryNoteId ?? null,
+          discrepancyEvidenceId: input.discrepancyEvidenceId ?? null,
           warehouseId: input.warehouseId,
           receiptSource: "purchase_order",
           purchaseOrderId: po.id,
           sourceReason: null,
+          hasDiscrepancy,
+          discrepancyStatus: hasDiscrepancy ? "open" : "none",
         })
         .returning();
 
       const createdItems = [];
       const overReceived: string[] = [];
+      const discrepancies: Array<{
+        materialId: string;
+        materialName: string;
+        unit: string;
+        dnQuantity: number;
+        arrivalQuantity: number;
+        variance: number;
+        discrepancyType: string;
+        discrepancyNotes: string;
+      }> = [];
 
       for (const p of prepared) {
         const [item] = await tx
@@ -6436,40 +7148,59 @@ export class DatabaseStorage implements IStorage {
             materialName: p.material.materialName,
             materialId: p.material.id,
             materialDescription: p.orderLine.itemDescription ?? null,
-            arrivalQuantity: p.quantity,
-            unit: p.orderLine.unit || p.material.unit,
+            arrivalQuantity: p.actualQty.toFixed(2),
+            dnQuantity: p.dnQty.toFixed(2),
+            discrepancyType: p.discrepancyType,
+            discrepancyNotes: p.discrepancyNotes,
+            unit: p.unit,
             poItemId: p.orderLine.id,
           })
           .returning();
         createdItems.push(item);
 
-        await tx.insert(stockMovements).values({
-          projectId: po.projectId,
-          warehouseId: input.warehouseId,
-          materialId: p.material.id,
-          movementType: "in",
-          quantity: p.quantity,
-          unit: p.orderLine.unit || p.material.unit,
-          sourceType: "delivery",
-          sourceId: receipt.id,
-          movementDate: input.arrivalDate,
-          performedBy: input.performedBy ?? null,
-          notes: p.notes,
-        });
-
-        const ordered = parseFloat(p.orderLine.quantity ?? "0");
-        const alreadyReceived = parseFloat(p.orderLine.receivedQuantity ?? "0");
-        const newReceived = alreadyReceived + parseFloat(p.quantity);
-        // Over-receipt is recorded rather than blocked: stock must match what is physically
-        // on site. The discrepancy is reported back to the caller instead.
-        if (newReceived > ordered) {
-          overReceived.push(`${p.material.materialName} (${newReceived} / ${ordered})`);
+        if (p.hasVariance) {
+          discrepancies.push({
+            materialId: p.material.id,
+            materialName: p.material.materialName,
+            unit: p.unit,
+            dnQuantity: p.dnQty,
+            arrivalQuantity: p.actualQty,
+            variance: Number((p.actualQty - p.dnQty).toFixed(2)),
+            discrepancyType: p.discrepancyType!,
+            discrepancyNotes: p.discrepancyNotes!,
+          });
         }
 
-        await tx
-          .update(poItems)
-          .set({ receivedQuantity: newReceived.toFixed(2) })
-          .where(eq(poItems.id, p.orderLine.id));
+        // Only physically accepted quantities enter warehouse stock and PO received totals.
+        if (p.actualQty > 0) {
+          await tx.insert(stockMovements).values({
+            projectId: po.projectId,
+            warehouseId: input.warehouseId,
+            materialId: p.material.id,
+            movementType: "in",
+            quantity: p.actualQty.toFixed(2),
+            unit: p.unit,
+            sourceType: "delivery",
+            sourceId: receipt.id,
+            movementDate: input.arrivalDate,
+            performedBy: input.performedBy ?? null,
+            notes: p.notes ?? p.discrepancyNotes,
+          });
+
+          const ordered = parseFloat(p.orderLine.quantity ?? "0");
+          const alreadyReceived = parseFloat(p.orderLine.receivedQuantity ?? "0");
+          const newReceived = alreadyReceived + p.actualQty;
+          // Over-receipt is recorded rather than blocked: stock must match what is physically
+          // on site. The discrepancy is reported back to the caller instead.
+          if (newReceived > ordered) {
+            overReceived.push(`${p.material.materialName} (${newReceived} / ${ordered})`);
+          }
+
+          await tx
+            .update(poItems)
+            .set({ receivedQuantity: newReceived.toFixed(2) })
+            .where(eq(poItems.id, p.orderLine.id));
+        }
       }
 
       // Recompute the order's status from all of its lines, not just the ones in this receipt.
@@ -6487,7 +7218,7 @@ export class DatabaseStorage implements IStorage {
           .where(eq(purchaseOrders.id, po.id));
       }
 
-      return { ...receipt, items: createdItems, purchaseOrderStatus: nextStatus, overReceived };
+      return { ...receipt, items: createdItems, purchaseOrderStatus: nextStatus, overReceived, discrepancies };
     });
   }
 

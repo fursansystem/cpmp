@@ -1,12 +1,12 @@
 import { type PaymentsReport } from "@shared/payments";
 import { enumLabelBilingual } from "@/lib/enums";
+import { exportSheetsToExcel, type ExcelSheetInput } from "@/lib/excel-utils";
 
 export async function exportPaymentsReportExcel(data: PaymentsReport, t: (key: string, opts?: any) => string) {
-  const XLSX = await import("xlsx");
-  const wb = XLSX.utils.book_new();
+  const sheets: ExcelSheetInput[] = [];
   const m = data.monitoring;
   const add = (name: string, rows: Record<string, unknown>[]) =>
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows.length ? rows : [{ "—": t("reports.excel_no_data") }]), name);
+    sheets.push({ name, rows: rows.length ? rows : [{ "—": t("reports.excel_no_data") }] });
 
   const PURPOSE_KEYS: Record<string, string> = { advance: "reports.purpose_advance", other: "reports.purpose_other", subcontractor: "reports.purpose_subcontractor" };
   const DECISION_KEYS: Record<string, string> = { order: "reports.decision_order", certificate: "reports.decision_certificate", waiver: "reports.decision_waiver", request: "reports.decision_request" };
@@ -104,5 +104,5 @@ export async function exportPaymentsReportExcel(data: PaymentsReport, t: (key: s
     [t("reports.th_amount")]: m.amount,
   })));
 
-  XLSX.writeFile(wb, `payments-report-${new Date().toISOString().split("T")[0]}.xlsx`);
+  await exportSheetsToExcel(`payments-report-${new Date().toISOString().split("T")[0]}.xlsx`, sheets);
 }

@@ -156,7 +156,8 @@
       "in": "Receipt",
       "out": "Issue",
       "transfer_in": "Transfer In",
-      "transfer_out": "Transfer Out"
+      "transfer_out": "Transfer Out",
+      "receipt_reversal": "Receipt Reversal"
     }
   },
   "approvers_dialog": {

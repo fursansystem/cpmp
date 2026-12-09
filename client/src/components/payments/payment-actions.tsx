@@ -15,7 +15,8 @@ import { RefLink } from "@/components/procurement/ref-link";
 import { CreateBillRequestDialog, type BillRequestPrefill } from "./bill-requests-tab";
 import { CreateOrderDialog } from "./orders-tab";
 import { FineDialog, type DeductionPrefill } from "./clearances-fines-tab";
-import { PaymentDialog, PoCard, StatusBadge, errorMessage, fmtDate, getJson, getProjectPayPerms, invalidatePayments, money, paymentsQuery, type PaymentsContext, type PaymentsOverview } from "./payments-common";
+import { PaymentDialog, PoCard, OpenDiscrepancyAlert, StatusBadge, errorMessage, fmtDate, getJson, getProjectPayPerms, invalidatePayments, money, paymentsQuery, type PaymentsContext, type PaymentsOverview } from "./payments-common";
+import type { OpenDeliveryDiscrepancy } from "@shared/payments";
 
 // What a page knows when it starts a payment action. Whatever is missing, the person fills in.
 export interface PaymentContext {
@@ -175,6 +176,7 @@ function RequestTransferDialog({ ctx, context, onClose }: { ctx: PaymentsContext
     subcontractors?: { id: string; name: string; scope?: string; phone?: string; taxNumber?: string }[];
     subcontractorContracts?: { id: string; contractNo: string; title: string; subcontractorId: string; contractValue: string; status: string }[];
     subcontractorCertificates?: { id: string; certNo: string; subcontractorId: string; contractId?: string; netPayable: string; status: string }[];
+    openDiscrepancies?: OpenDeliveryDiscrepancy[];
   }>({
     queryKey: ["payments", "sources", projectId],
     queryFn: () => getJson(`/api/payments/sources?projectId=${projectId}`),
@@ -211,6 +213,11 @@ function RequestTransferDialog({ ctx, context, onClose }: { ctx: PaymentsContext
   });
 
   const po = sources?.purchaseOrders.find((p) => p.id === form.purchaseOrderId);
+  const matchingDiscrepancies = (sources?.openDiscrepancies ?? []).filter((d) => {
+    if (context.sourceType === "delivery" && context.sourceId && d.deliveryId === context.sourceId) return true;
+    if (form.purchaseOrderId && d.purchaseOrderId === form.purchaseOrderId) return true;
+    return false;
+  });
 
   return (
     <PaymentDialog
@@ -232,6 +239,9 @@ function RequestTransferDialog({ ctx, context, onClose }: { ctx: PaymentsContext
       }
     >
         <div className="grid gap-3">
+          {matchingDiscrepancies.length > 0 && (
+            <OpenDiscrepancyAlert discrepancies={matchingDiscrepancies} />
+          )}
           {!context.projectId && (
             <Field label={t("common.project")}>
               <Select

@@ -85,7 +85,11 @@
     "low_stock_single": "نقص مخزون",
     "low_stock_multiple": "نقص مخزون في {{count}} مواد",
     "min_stock_label": "الحد الأدنى",
-    "low_stock_message": "انخفض الرصيد تحت الحد الأدنى — {{summary}}"
+    "low_stock_message": "انخفض الرصيد تحت الحد الأدنى — {{summary}}",
+    "discrepancy_title": "فرق استلام في المستودع ({{shipmentNumber}})",
+    "discrepancy_message": "سجّل {{receivedByName}} فرقًا بين إيصال المورد والمستلم الفعلي على الشحنة {{shipmentNumber}}{{poPart}} — {{summary}}",
+    "discrepancy_resolved_title": "تم إغلاق فرق الاستلام ({{shipmentNumber}})",
+    "discrepancy_resolved_message": "أغلق {{resolvedByName}} فرق الاستلام على الشحنة {{shipmentNumber}}{{poPart}} — {{actionLabel}}: {{notes}}"
   },
   "payments": {
     "bills_review": "وصلت أصول فواتير للمراجعة",

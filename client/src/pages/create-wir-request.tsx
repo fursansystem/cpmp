@@ -727,9 +727,10 @@ export default function CreateWirRequest() {
     enabled: !!activity?.projectId && isMAR,
   });
 
-  // Fetch deliveries for the project
+  // Fetch deliveries for the project (cancelled deliveries cannot be linked to an MIR)
   const { data: projectDeliveries = [] } = useQuery<EnrichedDelivery[]>({
     queryKey: ["/api/projects", activity?.projectId, "deliveries"],
+    select: (rows) => rows.filter((d) => (d as any).status !== "cancelled"),
     enabled: !!activity?.projectId && isMIR,
   });
 

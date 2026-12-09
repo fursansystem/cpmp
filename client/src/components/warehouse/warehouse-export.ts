@@ -1,4 +1,5 @@
 import type { StockBalance } from "@shared/schema";
+import { exportSheetsToExcel } from "@/lib/excel-utils";
 
 export async function exportStockBalances(balances: StockBalance[]) {
   const rows = balances.map((b) => ({
@@ -10,10 +11,8 @@ export async function exportStockBalances(balances: StockBalance[]) {
     "الحد الأدنى": b.minStockLevel,
     الحالة: b.isLowStock ? "تحت الحد" : "طبيعي",
   }));
-  const XLSX = await import("xlsx");
-  const ws = XLSX.utils.json_to_sheet(rows);
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, "الأرصدة");
-  XLSX.writeFile(wb, `stock-balances-${new Date().toISOString().split("T")[0]}.xlsx`);
+  await exportSheetsToExcel(`stock-balances-${new Date().toISOString().split("T")[0]}.xlsx`, [
+    { name: "الأرصدة", rows },
+  ]);
 }
 

@@ -29,7 +29,7 @@ import {
   Settings, Info, X, Check, Layers, ChevronDown, ChevronRight, Shield, Sliders,
   Download, Upload
 } from "lucide-react";
-import * as XLSX from "xlsx";
+import { exportSheetsToExcel, readExcelAsJson } from "@/lib/excel-utils";
 import { Checkbox } from "@/components/ui/checkbox";
 import type {
   Project, WorkLocation, ProjectFormSettings,
@@ -310,7 +310,7 @@ function WorkLocationTab({ projectId }: { projectId: string }) {
     setFormData(prev => ({ ...prev, [field]: value }));
   };
 
-  const handleExport = () => {
+  const handleExport = async () => {
     const dataToExport = locations.map(loc => ({
       'Unit ID': loc.unitCustomNumber || '',
       'Zone': loc.unitZone || '',
@@ -324,68 +324,51 @@ function WorkLocationTab({ projectId }: { projectId: string }) {
       'Part': loc.part || '',
     }));
 
-    const ws = XLSX.utils.json_to_sheet(dataToExport);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Work Locations");
-    XLSX.writeFile(wb, `Work_Locations_${projectId}.xlsx`);
+    await exportSheetsToExcel(`Work_Locations_${projectId}.xlsx`, [
+      { name: "Work Locations", rows: dataToExport },
+    ]);
     toast({ title: "Export successful" });
   };
 
-  const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = (evt) => {
-      try {
-        const bstr = evt.target?.result;
-        const wb = XLSX.read(bstr, { type: 'binary' });
-        const wsname = wb.SheetNames[0];
-        const ws = wb.Sheets[wsname];
-        const data = XLSX.utils.sheet_to_json(ws) as any[];
+    try {
+      const data = await readExcelAsJson(file);
 
-        const locationsToImport: InsertWorkLocation[] = data.map(row => {
-          // Helper to safely convert values to string or null
-          const toStringOrNull = (val: any): string | null => {
-            if (val === undefined || val === null || val === '') return null;
-            return String(val).trim();
-          };
+      const locationsToImport: InsertWorkLocation[] = data.map(row => {
+        // Helper to safely convert values to string or null
+        const toStringOrNull = (val: any): string | null => {
+          if (val === undefined || val === null || val === '') return null;
+          return String(val).trim();
+        };
 
-          return {
-            projectId,
-            unitCustomNumber: toStringOrNull(row['Unit ID']),
-            unitZone: toStringOrNull(row['Zone']),
-            unitCluster: toStringOrNull(row['Cluster']),
-            unitBlock: toStringOrNull(row['Block']),
-            buildingNo: toStringOrNull(row['Building']),
-            flatNo: toStringOrNull(row['Flat']),
-            areaM2: toStringOrNull(row['Area (m²)']),
-            floor: toStringOrNull(row['Floor']),
-            villaType: toStringOrNull(row['Villa Type']),
-            part: toStringOrNull(row['Part']),
-          };
-        });
+        return {
+          projectId,
+          unitCustomNumber: toStringOrNull(row['Unit ID']),
+          unitZone: toStringOrNull(row['Zone']),
+          unitCluster: toStringOrNull(row['Cluster']),
+          unitBlock: toStringOrNull(row['Block']),
+          buildingNo: toStringOrNull(row['Building']),
+          flatNo: toStringOrNull(row['Flat']),
+          areaM2: toStringOrNull(row['Area (m²)']),
+          floor: toStringOrNull(row['Floor']),
+          villaType: toStringOrNull(row['Villa Type']),
+          part: toStringOrNull(row['Part']),
+        };
+      });
 
-        // Batch import logic would be better but let's do sequential for simplicity in fast mode
-        // Or just suggest autonomous mode if we need full robust implementation
-        // For now, we'll try to process them
-        Promise.all(locationsToImport.map(loc => createMutation.mutateAsync(loc as InsertWorkLocation)))
-          .then(() => {
-            toast({ title: "Import successful", description: `Imported ${locationsToImport.length} locations` });
-          })
-          .catch(err => {
-            toast({ title: "Import partial or failed", description: err.message, variant: "destructive" });
-          });
-      } catch (err: any) {
-        toast({ title: "Import failed", description: "Invalid file format", variant: "destructive" });
-      }
-    };
-    reader.readAsBinaryString(file);
-    // Reset input
-    e.target.value = '';
+      await Promise.all(locationsToImport.map(loc => createMutation.mutateAsync(loc as InsertWorkLocation)));
+      toast({ title: "Import successful", description: `Imported ${locationsToImport.length} locations` });
+    } catch (err: any) {
+      toast({ title: "Import failed", description: err?.message || "Invalid file format", variant: "destructive" });
+    } finally {
+      e.target.value = '';
+    }
   };
 
-  const handleDownloadTemplate = () => {
+  const handleDownloadTemplate = async () => {
     const templateData = [{
       'Unit ID': 'Example-01',
       'Zone': 'North',
@@ -399,10 +382,9 @@ function WorkLocationTab({ projectId }: { projectId: string }) {
       'Part': 'Main',
     }];
 
-    const ws = XLSX.utils.json_to_sheet(templateData);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Template");
-    XLSX.writeFile(wb, "Work_Locations_Template.xlsx");
+    await exportSheetsToExcel("Work_Locations_Template.xlsx", [
+      { name: "Template", rows: templateData },
+    ]);
     toast({ title: "Template downloaded" });
   };
 
@@ -855,7 +837,7 @@ function WorkLevelsTab({ projectId }: { projectId: string }) {
   };
 
   // Excel Export
-  const handleExport = () => {
+  const handleExport = async () => {
     const exportData = levels.map((level, index) => ({
       '#': index + 1,
       'Code': level.code,
@@ -863,67 +845,53 @@ function WorkLevelsTab({ projectId }: { projectId: string }) {
       'Arabic Title': level.nameArabic,
     }));
 
-    const ws = XLSX.utils.json_to_sheet(exportData);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Work Levels");
-    XLSX.writeFile(wb, `Work_Levels_${projectId}.xlsx`);
+    await exportSheetsToExcel(`Work_Levels_${projectId}.xlsx`, [
+      { name: "Work Levels", rows: exportData },
+    ]);
     toast({ title: "Export successful" });
   };
 
   // Excel Import
-  const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = (evt) => {
-      try {
-        const bstr = evt.target?.result;
-        const wb = XLSX.read(bstr, { type: 'binary' });
-        const wsname = wb.SheetNames[0];
-        const ws = wb.Sheets[wsname];
-        const data = XLSX.utils.sheet_to_json(ws) as any[];
+    try {
+      const data = await readExcelAsJson(file);
 
-        const maxSortOrder = levels.reduce((max, l) => Math.max(max, l.sortOrder), 0);
+      const maxSortOrder = levels.reduce((max, l) => Math.max(max, l.sortOrder), 0);
 
-        const levelsToImport: InsertWorkLevel[] = data.map((row, index) => ({
-          projectId,
-          code: row['Code'] ? String(row['Code']).trim() : '',
-          nameEnglish: row['English Title'] ? String(row['English Title']).trim() : '',
-          nameArabic: row['Arabic Title'] ? String(row['Arabic Title']).trim() : '',
-          sortOrder: maxSortOrder + index + 1,
-        }));
+      const levelsToImport: InsertWorkLevel[] = data.map((row, index) => ({
+        projectId,
+        code: row['Code'] ? String(row['Code']).trim() : '',
+        nameEnglish: row['English Title'] ? String(row['English Title']).trim() : '',
+        nameArabic: row['Arabic Title'] ? String(row['Arabic Title']).trim() : '',
+        sortOrder: maxSortOrder + index + 1,
+      }));
 
-        // Filter out rows with missing required fields
-        const validLevels = levelsToImport.filter(l => l.code && l.nameEnglish && l.nameArabic);
+      // Filter out rows with missing required fields
+      const validLevels = levelsToImport.filter(l => l.code && l.nameEnglish && l.nameArabic);
 
-        Promise.all(validLevels.map(level => createMutation.mutateAsync(level)))
-          .then(() => {
-            toast({ title: "Import successful", description: `Imported ${validLevels.length} work levels` });
-          })
-          .catch(err => {
-            toast({ title: "Import partial or failed", description: err.message, variant: "destructive" });
-          });
-      } catch (err: any) {
-        toast({ title: "Import failed", description: "Invalid file format", variant: "destructive" });
-      }
-    };
-    reader.readAsBinaryString(file);
-    e.target.value = '';
+      await Promise.all(validLevels.map(level => createMutation.mutateAsync(level)));
+      toast({ title: "Import successful", description: `Imported ${validLevels.length} work levels` });
+    } catch (err: any) {
+      toast({ title: "Import failed", description: err?.message || "Invalid file format", variant: "destructive" });
+    } finally {
+      e.target.value = '';
+    }
   };
 
   // Download Template
-  const handleDownloadTemplate = () => {
+  const handleDownloadTemplate = async () => {
     const templateData = [{
       'Code': '01',
       'English Title': 'Ground Floor',
       'Arabic Title': 'الدور الأرضي',
     }];
 
-    const ws = XLSX.utils.json_to_sheet(templateData);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Template");
-    XLSX.writeFile(wb, "Work_Levels_Template.xlsx");
+    await exportSheetsToExcel("Work_Levels_Template.xlsx", [
+      { name: "Template", rows: templateData },
+    ]);
     toast({ title: "Template downloaded" });
   };
 
