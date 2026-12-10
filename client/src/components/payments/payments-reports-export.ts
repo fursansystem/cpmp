@@ -1,8 +1,9 @@
+import type { TFunction } from "i18next";
 import { type PaymentsReport } from "@shared/payments";
 import { enumLabelBilingual } from "@/lib/enums";
 import { exportSheetsToExcel, type ExcelSheetInput } from "@/lib/excel-utils";
 
-export async function exportPaymentsReportExcel(data: PaymentsReport, t: (key: string, opts?: any) => string) {
+export async function exportPaymentsReportExcel(data: PaymentsReport, t: TFunction<"payments">) {
   const sheets: ExcelSheetInput[] = [];
   const m = data.monitoring;
   const add = (name: string, rows: Record<string, unknown>[]) =>

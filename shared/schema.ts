@@ -1667,6 +1667,7 @@ export const insertRequestRevisionSchema = createInsertSchema(requestRevisions, 
   workLevelName: z.string().optional(),
 }).extend({
   id: z.string().optional(),
+  metadata: z.record(z.string(), z.any()).nullable().optional(),
   createdAt: z.string().optional()
 });
 export type InsertRequestRevision = z.infer<typeof insertRequestRevisionSchema>;
@@ -2570,7 +2571,9 @@ export type InsertSnagItem = z.infer<typeof insertSnagItemSchema>;
 export type UpdateSnagItem = z.infer<typeof updateSnagItemSchema>;
 export type SnagItem = typeof snagItems.$inferSelect;
 
-export const insertSnagItemHistorySchema = createInsertSchema(snagItemHistory);
+export const insertSnagItemHistorySchema = createInsertSchema(snagItemHistory).extend({
+  attachments: z.array(z.string()).nullable().optional(),
+});
 export type InsertSnagItemHistory = z.infer<typeof insertSnagItemHistorySchema>;
 export type SnagItemHistory = typeof snagItemHistory.$inferSelect;
 

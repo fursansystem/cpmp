@@ -2,6 +2,7 @@ import { OPEN_PERMIT, type PermitFeeRow } from "@shared/permits";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSearch } from "wouter";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, FileSpreadsheet, FileText, HardHat, Hourglass, Landmark, PackageSearch, PieChart, Printer, Scissors, Store, Timer, TrendingUp } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -1053,7 +1054,7 @@ export const isReportId = (v: unknown): v is ReportId => REPORT_DEFS.some((r) =>
 
 type Headline = { text: string; tone?: "warn" | "ok" };
 
-function headlines(data: PaymentsOverview, t: (key: string, opts?: any) => string): Partial<Record<ReportId, Headline>> {
+function headlines(data: PaymentsOverview, t: TFunction<"payments">): Partial<Record<ReportId, Headline>> {
   const aging = agingRows(data);
   const over90 = sum(aging, (r) => r.buckets[3]);
   const unpaid = sum(aging, (r) => sum(r.buckets, (x) => x));

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import i18n from "@/lib/i18n";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Search, Paperclip, Printer, Send, CheckCircle2, XCircle, Banknote, Ban, AlertTriangle, FileSearch, FileCheck, FileText, Plug, RefreshCw } from "lucide-react";
@@ -176,8 +177,9 @@ export function OrdersTab({ ctx, projectId, data, draft, onDraftClose, onStartDr
   );
 }
 
-function sourceLabel(o: any, data: PaymentsOverview, t?: (key: string, opts?: any) => string): string {
-  const tr = (k: string, opts?: any): string => String(t ? t(k, opts) : i18n.t(k, { ns: "payments", ...opts }));
+function sourceLabel(o: any, data: PaymentsOverview, t?: TFunction<"payments">): string {
+  const tr = (k: string, opts?: Record<string, unknown>): string =>
+    String(t ? (opts ? t(k, opts) : t(k)) : i18n.t(k, { ns: "payments", ...opts }));
   if (o.billRequestId) {
     const b = data.billRequests.find((x) => x.id === o.billRequestId);
     const nos = (b?.invoices ?? []).map((i: any) => i.invoiceNo).join(", ");
