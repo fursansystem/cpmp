@@ -180,12 +180,12 @@ function AppLayout() {
     <RequireAuth>
       <BackgroundDataPreloader />
       <LoginSummary />
-      <SidebarProvider style={style as React.CSSProperties} defaultOpen={false}>
-        <div className="flex h-full w-full overflow-hidden bg-[#F8FAFC] dark:bg-background">
+      <SidebarProvider className="h-svh overflow-hidden" style={style as React.CSSProperties} defaultOpen={false}>
+        <div className="flex h-svh w-full overflow-hidden bg-[#F8FAFC] dark:bg-background">
           <AppSidebar />
           <div className="flex flex-col flex-1 min-w-0 overflow-hidden">
             <AppHeader />
-            <main ref={mainRef} className="flex-1 w-full overflow-auto">
+            <main ref={mainRef} className="flex-1 min-h-0 w-full overflow-auto">
               <ProtectedRoutes />
             </main>
           </div>
