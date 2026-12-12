@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { useLocation } from "wouter";
 import { useTranslation } from "react-i18next";
 import { Printer, FileSpreadsheet, FileText, Banknote, ShieldAlert, Gavel, Hourglass, HardHat, ShoppingCart, AlertTriangle, FileWarning, Clock, Receipt, Timer, Split } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -34,6 +35,12 @@ function Kpi({ icon: Icon, label, value, sub, tone }: { icon: any; label: string
 
 export function ReportsTab({ projectId, projectName }: { projectId: string; projectName: string }) {
   const { t } = useTranslation("payments");
+  const [, setLocation] = useLocation();
+  const openTabFocus = (tab: string, id?: string, rowProjectId?: string) => {
+    if (!id) return;
+    const pid = rowProjectId || (projectId !== "all" ? projectId : "");
+    setLocation(`/payments?tab=${tab}${pid ? `&project=${pid}` : ""}&focus=${id}`);
+  };
   const { data, isLoading } = useQuery<PaymentsReport>({
     queryKey: ["payments", "reports", projectId],
     queryFn: () => getJson(`/api/payments/reports${projectId === "all" ? "" : `?projectId=${projectId}`}`),
@@ -145,8 +152,12 @@ export function ReportsTab({ projectId, projectName }: { projectId: string; proj
               <TableBody>
                 {m.paymentsWithoutOriginals.rows.length === 0 && <TableRow><TableCell colSpan={7} className="text-center text-muted-foreground py-6">{t("reports.all_have_originals")}</TableCell></TableRow>}
                 {m.paymentsWithoutOriginals.rows.map((r) => (
-                  <TableRow key={r.orderNo + r.projectName}>
-                    <TableCell className="font-mono text-xs">{r.orderNo}</TableCell>
+                  <TableRow
+                    key={r.orderNo + r.projectName}
+                    className={r.id ? "cursor-pointer hover:bg-muted/50" : undefined}
+                    onClick={() => openTabFocus("orders", r.id, r.projectId)}
+                  >
+                    <TableCell className="font-mono text-xs text-primary underline-offset-4 hover:underline">{r.orderNo}</TableCell>
                     <TableCell>{r.projectName}</TableCell>
                     <TableCell>{r.payeeName}</TableCell>
                     <TableCell>{PURPOSE_KEYS[r.purpose] ? t(PURPOSE_KEYS[r.purpose]) : r.purpose}</TableCell>
@@ -167,16 +178,28 @@ export function ReportsTab({ projectId, projectName }: { projectId: string; proj
               <TableHeader><TableRow><TableHead>{t("reports.th_kind")}</TableHead><TableHead>{t("reports.th_ref")}</TableHead><TableHead>{t("reports.th_project")}</TableHead><TableHead>{t("reports.th_description")}</TableHead><TableHead className="text-end">{t("reports.th_amount")}</TableHead><TableHead className="text-end">{t("reports.th_days")}</TableHead></TableRow></TableHeader>
               <TableBody>
                 {m.delayedDecisions.rows.length === 0 && <TableRow><TableCell colSpan={6} className="text-center text-muted-foreground py-6">{t("reports.no_delayed")}</TableCell></TableRow>}
-                {m.delayedDecisions.rows.map((r, i) => (
-                  <TableRow key={i}>
+                {m.delayedDecisions.rows.map((r, i) => {
+                  const openDelayed = () => {
+                    if (!r.id) return;
+                    if (r.kind === "certificate") setLocation(`/payments/certificates/${r.id}`);
+                    else if (r.kind === "waiver") openTabFocus("fines", r.id, r.projectId);
+                    else openTabFocus("orders", r.id, r.projectId);
+                  };
+                  return (
+                  <TableRow
+                    key={i}
+                    className={r.id ? "cursor-pointer hover:bg-muted/50" : undefined}
+                    onClick={openDelayed}
+                  >
                     <TableCell>{DECISION_KEYS[r.kind] ? t(DECISION_KEYS[r.kind]) : r.kind}</TableCell>
-                    <TableCell className="font-mono text-xs">{r.ref || "—"}</TableCell>
+                    <TableCell className="font-mono text-xs text-primary underline-offset-4 hover:underline">{r.ref || "—"}</TableCell>
                     <TableCell>{r.projectName}</TableCell>
                     <TableCell>{r.title}</TableCell>
                     <TableCell className="text-end tabular-nums">{money(r.amount)}</TableCell>
                     <TableCell className="text-end tabular-nums text-destructive font-semibold">{r.ageDays}</TableCell>
                   </TableRow>
-                ))}
+                  );
+                })}
               </TableBody>
             </Table>
           </CardContent>
@@ -334,8 +357,12 @@ export function ReportsTab({ projectId, projectName }: { projectId: string; proj
               <TableBody>
                 {data.billRequestAging.length === 0 && <TableRow><TableCell colSpan={5} className="text-center text-muted-foreground py-6">{t("reports.no_open_requests")}</TableCell></TableRow>}
                 {data.billRequestAging.slice(0, 15).map((b) => (
-                  <TableRow key={`${b.projectName}-${b.requestNo}`}>
-                    <TableCell className="font-mono text-xs">{b.requestNo}</TableCell>
+                  <TableRow
+                    key={`${b.projectName}-${b.requestNo}`}
+                    className={b.id ? "cursor-pointer hover:bg-muted/50" : undefined}
+                    onClick={() => openTabFocus("bills", b.id, b.projectId)}
+                  >
+                    <TableCell className="font-mono text-xs text-primary underline-offset-4 hover:underline">{b.requestNo}</TableCell>
                     <TableCell>{b.projectName}</TableCell>
                     <TableCell>{b.payeeName}</TableCell>
                     <TableCell>{enumText("bill_request", b.status)}</TableCell>
@@ -376,8 +403,12 @@ export function ReportsTab({ projectId, projectName }: { projectId: string; proj
             <TableBody>
               {data.openFines.length === 0 && <TableRow><TableCell colSpan={7} className="text-center text-muted-foreground py-6">{t("reports.no_open_fines")}</TableCell></TableRow>}
               {data.openFines.map((f, i) => (
-                <TableRow key={i}>
-                  <TableCell className="font-semibold">{f.title}</TableCell>
+                <TableRow
+                  key={i}
+                  className={f.id ? "cursor-pointer hover:bg-muted/50" : undefined}
+                  onClick={() => openTabFocus("fines", f.id, f.projectId)}
+                >
+                  <TableCell className="font-semibold text-primary underline-offset-4 hover:underline">{f.title}</TableCell>
                   <TableCell>{f.projectName}</TableCell>
                   <TableCell>{f.authority ?? "—"}</TableCell>
                   <TableCell>{enumText("liable_party", f.liableParty)}</TableCell>

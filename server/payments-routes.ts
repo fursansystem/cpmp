@@ -4278,18 +4278,18 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     const late = DECISION_OVERDUE_DAYS;
     const lateRows: PaymentsMonitoring["delayedDecisions"]["rows"] = [
       ...orders.filter((o) => o.status === "pending_approval" && ageOf(o.submittedAt) > late).map((o) => ({
-        projectName: name.get(o.projectId) ?? "", kind: "order" as const, ref: o.orderNo, title: o.payeeName, amount: n(o.amount), ageDays: ageOf(o.submittedAt),
+        id: o.id, projectId: o.projectId, projectName: name.get(o.projectId) ?? "", kind: "order" as const, ref: o.orderNo, title: o.payeeName, amount: n(o.amount), ageDays: ageOf(o.submittedAt),
       })),
       // transfer requests waiting on a project manager (from creation) or on accounting (from approval)
       ...orders.filter((o) => ["requested", "request_approved"].includes(o.status) && ageOf(o.status === "requested" ? o.createdAt : o.updatedAt) > late).map((o) => ({
-        projectName: name.get(o.projectId) ?? "", kind: "request" as const, ref: o.orderNo, title: `${o.payeeName} — ${o.status === "requested" ? "بانتظار مدير المشروع" : "بانتظار المحاسبة"}`, amount: n(o.amount), ageDays: ageOf(o.status === "requested" ? o.createdAt : o.updatedAt),
+        id: o.id, projectId: o.projectId, projectName: name.get(o.projectId) ?? "", kind: "request" as const, ref: o.orderNo, title: `${o.payeeName} — ${o.status === "requested" ? "بانتظار مدير المشروع" : "بانتظار المحاسبة"}`, amount: n(o.amount), ageDays: ageOf(o.status === "requested" ? o.createdAt : o.updatedAt),
       })),
       ...subCerts.filter((c) => c.status === "submitted" && ageOf(c.submittedAt) > late).map((c) => ({
-        projectName: name.get(c.projectId) ?? "", kind: "certificate" as const, ref: c.certNo, title: c.subcontractorName, amount: n(c.netPayable), ageDays: ageOf(c.submittedAt),
+        id: c.id, projectId: c.projectId, projectName: name.get(c.projectId) ?? "", kind: "certificate" as const, ref: c.certNo, title: c.subcontractorName, amount: n(c.netPayable), ageDays: ageOf(c.submittedAt),
       })),
       // a waiver request locks the fine, so its last update is when it was asked
       ...fines.filter((f) => f.status === "waiver_requested" && ageOf(f.updatedAt) > late).map((f) => ({
-        projectName: name.get(f.projectId) ?? "", kind: "waiver" as const, ref: f.referenceNo ?? "", title: f.title, amount: Math.max(0, n(f.amount) - n(f.paidAmount)), ageDays: ageOf(f.updatedAt),
+        id: f.id, projectId: f.projectId, projectName: name.get(f.projectId) ?? "", kind: "waiver" as const, ref: f.referenceNo ?? "", title: f.title, amount: Math.max(0, n(f.amount) - n(f.paidAmount)), ageDays: ageOf(f.updatedAt),
       })),
     ].sort((a, b) => b.ageDays - a.ageDays);
 
@@ -4322,6 +4322,8 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
         advances: { count: advancesOpen.length, amount: sumAmount(advancesOpen) },
         rows: noOriginals
           .map(({ o, req }) => ({
+            id: o.id,
+            projectId: o.projectId,
             projectName: name.get(o.projectId) ?? "",
             orderNo: o.orderNo,
             payeeName: o.payeeName,
@@ -4440,6 +4442,8 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       billRequestAging: bills
         .filter((b) => isOpen(OPEN_BILL_REQUEST, b.status))
         .map((b) => ({
+          id: b.id,
+          projectId: b.projectId,
           projectName: name.get(b.projectId) ?? "",
           requestNo: b.requestNo,
           payeeName: b.payeeName,
@@ -4464,6 +4468,8 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       openFines: fines
         .filter((f) => isOpen(OPEN_FINE, f.status))
         .map((f) => ({
+          id: f.id,
+          projectId: f.projectId,
           projectName: name.get(f.projectId) ?? "",
           title: f.title,
           authority: f.authority,

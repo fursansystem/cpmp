@@ -204,7 +204,7 @@ export interface PaymentsMonitoring {
     notRequested: { count: number; amount: number };
     requestedPending: { count: number; amount: number };
     advances: { count: number; amount: number }; // the advance payments among them
-    rows: { projectName: string; orderNo: string; payeeName: string; purpose: string; amount: number; paidDate: string | null; ageDays: number; state: "not_requested" | "pending"; requestNo: string | null }[];
+    rows: { id?: string; projectId?: string; projectName: string; orderNo: string; payeeName: string; purpose: string; amount: number; paidDate: string | null; ageDays: number; state: "not_requested" | "pending"; requestNo: string | null }[];
   };
   // Waiting on a project manager for more than DECISION_OVERDUE_DAYS
   delayedDecisions: {
@@ -215,7 +215,7 @@ export interface PaymentsMonitoring {
     waivers: number;
     total: number;
     oldestDays: number;
-    rows: { projectName: string; kind: "order" | "certificate" | "waiver" | "request"; ref: string; title: string; amount: number; ageDays: number }[];
+    rows: { id?: string; projectId?: string; projectName: string; kind: "order" | "certificate" | "waiver" | "request"; ref: string; title: string; amount: number; ageDays: number }[];
   };
   // Invoices whose originals are in but which are not paid yet: what the company owes
   unpaidInvoices: {
@@ -271,12 +271,12 @@ export interface PaymentsReport {
   };
   byProject: PaymentsProjectSummary[];
   monthlyPaid: { month: string; amount: number }[];
-  billRequestAging: { projectName: string; requestNo: string; payeeName: string; status: string; ageDays: number; dueDate: string | null; overdue: boolean }[];
+  billRequestAging: { id?: string; projectId?: string; projectName: string; requestNo: string; payeeName: string; status: string; ageDays: number; dueDate: string | null; overdue: boolean }[];
   purchaseOrders: PoSummary[];
   projectBudgets: ProjectBudgetRow[];
   monitoring: PaymentsMonitoring;
   // One row per subcontractor: where its contract stands
   subcontractors: { projectName: string; subcontractorName: string; contractValue: number; certifiedGross: number; retentionHeld: number; paidNet: number; payableNet: number; certificates: number }[];
   clearancesAttention: { projectName: string; title: string; authority: string | null; status: string; expiryDate: string | null; dueDate: string | null; reason: "expired" | "expiring" | "overdue" }[];
-  openFines: { projectName: string; title: string; authority: string | null; liableParty: string; status: string; amount: number; dueDate: string | null }[];
+  openFines: { id?: string; projectId?: string; projectName: string; title: string; authority: string | null; liableParty: string; status: string; amount: number; dueDate: string | null }[];
 }

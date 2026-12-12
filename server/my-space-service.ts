@@ -1292,7 +1292,7 @@ export async function buildMySpaceStage1Payload(
       slaBreached: overdueDays > 0,
       slaDueToday: false,
       completedToday: Boolean(cb.approvedAt && isoDay(cb.approvedAt) === todayIso),
-      deepLink: `/payments`,
+      deepLink: `/payments?tab=subcontractors&project=${cb.projectId}`,
       directDraggable: false,
       preparerUserId: cb.createdBy ?? null,
       preparerName: cb.createdBy ? userNameById.get(cb.createdBy) || null : null,
@@ -1647,7 +1647,7 @@ export async function buildMySpaceStage1Payload(
       slaBreached: overdueDays > 0,
       slaDueToday: !isDone && dueIso === todayIso,
       completedToday: Boolean(br.receivedAt && isoDay(br.receivedAt) === todayIso),
-      deepLink: `/payments`,
+      deepLink: `/payments?tab=bills&project=${br.projectId}&focus=${br.id}`,
       directDraggable: false,
       preparerUserId: br.submittedBy ?? br.requestedBy ?? null,
       preparerName:
@@ -1750,7 +1750,7 @@ export async function buildMySpaceStage1Payload(
         (po.approvedAt && isoDay(po.approvedAt) === todayIso) ||
           (po.paidAt && isoDay(po.paidAt) === todayIso)
       ),
-      deepLink: `/payments`,
+      deepLink: `/payments?tab=orders&project=${po.projectId}&focus=${po.id}`,
       directDraggable: false,
       preparerUserId: po.createdBy ?? null,
       preparerName: po.createdBy ? userNameById.get(po.createdBy) || null : null,
@@ -1823,7 +1823,7 @@ export async function buildMySpaceStage1Payload(
       slaBreached: overdueDays > 0,
       slaDueToday: !isDone && dueIso === todayIso,
       completedToday: false,
-      deepLink: `/payments`,
+      deepLink: `/payments?tab=fines&project=${fine.projectId}&focus=${fine.id}`,
       directDraggable: false,
       preparerUserId: fine.waiverRequestedBy ?? fine.createdBy ?? null,
       preparerName:
