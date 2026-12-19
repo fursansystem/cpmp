@@ -3,17 +3,17 @@
 module.exports = {
   apps: [
     {
-      name: 'PMPro',
+      name: 'PMProTest',
       script: 'dist/index.js',
       node_args: '--env-file=.env',
       cwd: './',
-      instances: 1,
+      instances: 2,
       exec_mode: 'fork',
       autorestart: true,
       watch: false,
-      max_memory_restart: '1024M',
+      max_memory_restart: '2048M',
       env: {
-        NODE_ENV: 'production',
+        NODE_ENV: 'development',
       },
     },
   ],
