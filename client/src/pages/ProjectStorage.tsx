@@ -385,12 +385,102 @@ export default function ProjectStorage() {
     setMovingItems(itemsToMove);
   };
 
+  const sanitizeZipName = (name: string) =>
+    (name || "unnamed").replace(/[\\/:*?"<>|]/g, "_").trim() || "unnamed";
+
+  const handleZipDownload = async (selectedFolders: ProjectFolder[], selectedDocs: Document[]) => {
+    toast({ title: isAr ? "جاري التجهيز..." : "Preparing ZIP...", description: isAr ? "يتم تجميع الملفات في ملف مضغوط." : "Collecting files into a ZIP archive." });
+    try {
+      const { default: JSZip } = await import("jszip");
+      const zip = new JSZip();
+
+      const childFolders = (parentId: string) => folders.filter(f => f.parentId === parentId);
+      const childDocs = (folderId: string) => documents.filter(d => d.folderId === folderId);
+
+      const entries: { path: string; doc: Document }[] = [];
+      const emptyDirs: string[] = [];
+      const collect = (folder: ProjectFolder, prefix: string) => {
+        const dir = `${prefix}${sanitizeZipName(folder.name)}/`;
+        emptyDirs.push(dir);
+        childDocs(folder.id).forEach(d => entries.push({ path: dir, doc: d }));
+        childFolders(folder.id).forEach(f => collect(f, dir));
+      };
+      selectedFolders.forEach(f => collect(f, ""));
+      selectedDocs.forEach(d => entries.push({ path: "", doc: d }));
+      emptyDirs.forEach(dir => zip.folder(dir));
+
+      const usedNames = new Set<string>();
+      let failed = 0;
+      for (const entry of entries) {
+        let doc = entry.doc;
+        try {
+          if (!doc.fileUrl && !doc.fileData) {
+            const res = await apiRequest("GET", `/api/documents/${doc.id}`);
+            if (res.ok) doc = await res.json();
+          }
+          const source = doc.fileUrl || doc.fileData;
+          if (!source) { failed++; continue; }
+          const response = await fetch(getFileUrl(source));
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const blob = await response.blob();
+
+          const baseName = sanitizeZipName(doc.fileName || doc.name || "file");
+          let fullPath = `${entry.path}${baseName}`;
+          let n = 1;
+          while (usedNames.has(fullPath)) {
+            const dot = baseName.lastIndexOf(".");
+            const stem = dot > 0 ? baseName.slice(0, dot) : baseName;
+            const ext = dot > 0 ? baseName.slice(dot) : "";
+            fullPath = `${entry.path}${stem} (${n++})${ext}`;
+          }
+          usedNames.add(fullPath);
+          zip.file(fullPath, blob);
+        } catch (err) {
+          console.error("Failed to add file to ZIP:", doc.fileName || doc.name, err);
+          failed++;
+        }
+      }
+
+      const content = await zip.generateAsync({ type: "blob" });
+      const url = window.URL.createObjectURL(content);
+      const a = document.createElement("a");
+      a.style.display = "none";
+      a.href = url;
+      const zipBase = selectedFolders.length === 1 && selectedDocs.length === 0
+        ? sanitizeZipName(selectedFolders[0].name)
+        : sanitizeZipName(project?.name || "project-storage");
+      a.download = `${zipBase}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        document.body.removeChild(a);
+        window.URL.revokeObjectURL(url);
+      }, 1000);
+
+      toast({
+        title: isAr ? "تم تجهيز الملف المضغوط" : "ZIP ready",
+        description: failed > 0
+          ? (isAr ? `تعذر تضمين ${failed} ملف.` : `${failed} file(s) could not be included.`)
+          : undefined,
+        variant: failed > 0 ? "destructive" : undefined,
+      });
+    } catch (error) {
+      console.error("ZIP download failed:", error);
+      toast({ title: isAr ? "فشل إنشاء الملف المضغوط" : "ZIP creation failed", variant: "destructive" });
+    }
+  };
+
   const handleBulkDownload = async () => {
+    const foldersToDownload = filteredFolders.filter(f => selectedIds.has(f.id));
     const docsToDownload = filteredDocs.filter(d => selectedIds.has(d.id));
+    if (foldersToDownload.length > 0) {
+      await handleZipDownload(foldersToDownload, docsToDownload);
+      return;
+    }
     if (docsToDownload.length === 0) {
       toast({
-        title: "No files selected",
-        description: "Please select at least one file to download. Folders cannot be downloaded directly.",
+        title: "No items selected",
+        description: "Please select at least one file or folder to download.",
         variant: "destructive"
       });
       return;
