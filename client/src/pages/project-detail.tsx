@@ -1,5 +1,5 @@
 import { PaymentActionButtons } from "@/components/payments/payment-actions";
-import { useState } from "react";
+import { Suspense, lazy, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useParams, useLocation } from "wouter";
 import {
@@ -40,7 +40,13 @@ import { cn } from "@/lib/utils";
 import type { Project } from "@shared/schema";
 import { useAuth } from "@/lib/auth";
 import { ProjectPartiesCard } from "@/components/project-parties-card";
-import { ProjectWorkflowMatrixDialog } from "@/components/workflow/project-workflow-matrix-dialog";
+import { preloadRoute } from "@/lib/route-preloader";
+
+const ProjectWorkflowMatrixDialog = lazy(() =>
+  import("@/components/workflow/project-workflow-matrix-dialog").then((m) => ({
+    default: m.ProjectWorkflowMatrixDialog,
+  })),
+);
 
 const statusConfig = {
   active: { label: "Active", className: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20" },
@@ -92,32 +98,31 @@ export default function ProjectDetail() {
     enabled: !!projectId,
   });
 
-  // Live figures for the licences card (الرخص والمعاملات)
-  const { data: permitsOverview } = useQuery<{ transactions: { status: string; attention: string | null }[] }>({
-    queryKey: ["permits", "overview", projectId],
+  // Live figures for the licences card (الرخص والمعاملات) — lightweight project card summary
+  const { data: permitsCardSummary } = useQuery<{ open: number; attention: number } | null>({
+    queryKey: ["permits", "project-card", projectId],
     queryFn: async () => {
-      const res = await fetch(`/api/permits/overview?projectId=${projectId}`, { credentials: "include" });
-      return res.ok ? res.json() : { transactions: [] };
+      const res = await fetch(`/api/permits/project-card-summary?projectId=${projectId}`, { credentials: "include" });
+      return res.ok ? res.json() : null;
     },
     enabled: !!projectId,
     meta: { persist: false },
   });
-  const permitsOpen = permitsOverview?.transactions.filter((t) => ["not_started", "in_progress", "submitted", "returned"].includes(t.status)).length ?? 0;
-  const permitsAttention = permitsOverview?.transactions.filter((t) => t.attention).length ?? 0;
+  const permitsOpen = permitsCardSummary?.open ?? 0;
+  const permitsAttention = permitsCardSummary?.attention ?? 0;
 
-  // Live figures for the Payments card: what is open, and what is late
+  // Live figures for the Payments card: what is open, and what is late (lightweight card summary)
   const { data: paymentsReport } = useQuery<{
     totals: { openBillRequests: number; ordersPendingApproval: number; subCertsPendingCount: number };
     monitoring: {
       delayedDecisions: { total: number };
       paymentsWithoutOriginals: { notRequested: { count: number }; requestedPending: { count: number } };
-      unpaidInvoices: { amount: number };
     };
-  }>({
+  } | null>({
     queryKey: ["payments", "project-card", projectId],
     queryFn: async () => {
-      // A failing report must not take the project page down with it: the card just shows its default text
-      const res = await fetch(`/api/payments/reports?projectId=${projectId}`, { credentials: "include" });
+      // A failing summary must not take the project page down with it: the card just shows its default text
+      const res = await fetch(`/api/payments/project-card-summary?projectId=${projectId}`, { credentials: "include" });
       if (!res.ok) return null;
       const body = await res.json();
       return body?.totals && body?.monitoring ? body : null;
@@ -224,11 +229,11 @@ export default function ProjectDetail() {
     },
     {
       title: t("cards.permits.title"),
-      description: permitsOverview
+      description: permitsCardSummary
         ? t("cards.permits.summary", { open: permitsOpen, attention: permitsAttention })
         : t("cards.permits.description"),
       icon: Landmark,
-      count: permitsOverview ? permitsOpen : "—",
+      count: permitsCardSummary ? permitsOpen : "—",
       link: `/permits?project=${projectId}`,
       color: "text-sky-600",
       bg: "bg-sky-50 dark:bg-sky-900/10",
@@ -328,6 +333,7 @@ export default function ProjectDetail() {
             <Button
               variant="outline"
               size="sm"
+              onPointerEnter={() => preloadRoute(`/projects/${projectId}/workflow`)}
               onClick={() => navigate(`/projects/${projectId}/workflow`)}
               className="gap-2 font-bold rounded-xl border-primary/20 hover:border-primary/50 hover:bg-primary/5 text-primary text-xs shadow-xs"
             >
@@ -510,6 +516,7 @@ export default function ProjectDetail() {
                   "group relative overflow-hidden cursor-pointer rounded-[1.5rem] border-none bg-white dark:bg-muted/5 shadow-xl",
                   !card.active && "opacity-80 grayscale-[0.5]"
                 )}
+                onPointerEnter={() => card.active && preloadRoute(card.link)}
                 onClick={() => card.active && navigate(card.link)}
               >
                 <div className={cn(
@@ -546,11 +553,15 @@ export default function ProjectDetail() {
         </div>
       </div>
 
-      <ProjectWorkflowMatrixDialog
-        open={workflowOpen}
-        onOpenChange={setWorkflowOpen}
-        projectId={projectId || ""}
-      />
+      {workflowOpen && (
+        <Suspense fallback={null}>
+          <ProjectWorkflowMatrixDialog
+            open={workflowOpen}
+            onOpenChange={setWorkflowOpen}
+            projectId={projectId || ""}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

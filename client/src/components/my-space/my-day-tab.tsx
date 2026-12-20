@@ -1,12 +1,14 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useMutation } from "@tanstack/react-query";
+import { LayoutGroup, motion, useReducedMotion } from "framer-motion";
 import {
   AlertTriangle,
   CalendarClock,
   CheckCircle2,
-  ChevronDown,
   Flame,
+  LayoutGrid,
+  List,
   Lock,
   Plus,
   RotateCcw,
@@ -20,11 +22,6 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 import { num } from "@/lib/i18n-format";
 import { apiRequest, queryClient } from "@/lib/queryClient";
@@ -59,10 +56,35 @@ export function MyDayTab({
     selectedProjectFilter === "personal" || payload.projects.length === 0
   );
 
-  const [openOverdue, setOpenOverdue] = useState(true);
-  const [openApprovals, setOpenApprovals] = useState(true);
-  const [openPinned, setOpenPinned] = useState(true);
-  const [openScheduled, setOpenScheduled] = useState(true);
+  type SectionKey = "overdue" | "approvals" | "pinned" | "scheduled";
+
+  const [activeSection, setActiveSection] = useState<SectionKey>(() => {
+    if (payload.myDay.overdueIds.length > 0) return "overdue";
+    if (payload.myDay.approvalsTodayIds.length > 0) return "approvals";
+    if (payload.myDay.dueOrPinnedTodayIds.length > 0) return "pinned";
+    if (payload.myDay.scheduledSiteTodayIds.length > 0) return "scheduled";
+    return "overdue";
+  });
+  const prefersReducedMotion = useReducedMotion();
+  const morphTransition = prefersReducedMotion
+    ? { duration: 0.01 }
+    : { type: "spring" as const, stiffness: 170, damping: 21, mass: 1 };
+  const [viewMode, setViewMode] = useState<"list" | "grid">(() => {
+    try {
+      return localStorage.getItem("myspace-myday-view") === "grid" ? "grid" : "list";
+    } catch {
+      return "list";
+    }
+  });
+
+  const handleViewModeChange = (mode: "list" | "grid") => {
+    setViewMode(mode);
+    try {
+      localStorage.setItem("myspace-myday-view", mode);
+    } catch {
+      /* ignore storage errors */
+    }
+  };
 
   const resolveList = (uids: string[]) =>
     uids.map((id) => filteredByUid.get(id)).filter(Boolean) as UnifiedWorkItem[];
@@ -129,7 +151,7 @@ export function MyDayTab({
       value: payload.kpis.todayTotal,
       icon: Sun,
       tone: "text-amber-600 bg-amber-500/10",
-      onClick: () => setOpenPinned(true),
+      onClick: () => setActiveSection("pinned"),
     },
     {
       key: "overdue",
@@ -140,7 +162,7 @@ export function MyDayTab({
         payload.kpis.overdueOrSlaBreached > 0
           ? "text-red-600 bg-red-500/10"
           : "text-slate-500 bg-slate-500/10",
-      onClick: () => setOpenOverdue(true),
+      onClick: () => setActiveSection("overdue"),
     },
     {
       key: "approvals",
@@ -156,7 +178,7 @@ export function MyDayTab({
       value: payload.kpis.scheduledTodayCount,
       icon: CalendarClock,
       tone: "text-sky-600 bg-sky-500/10",
-      onClick: () => setOpenScheduled(true),
+      onClick: () => setActiveSection("scheduled"),
     },
     {
       key: "critical",
@@ -266,50 +288,143 @@ export function MyDayTab({
     </div>
   );
 
-  const renderSection = (
-    title: string,
-    count: number,
-    open: boolean,
-    onOpenChange: (v: boolean) => void,
-    list: UnifiedWorkItem[],
-    emptyText: string,
-    accentClass: string,
-    showApproveJump = false
-  ) => (
-    <Collapsible open={open} onOpenChange={onOpenChange}>
-      <Card className="overflow-hidden border-slate-200/80 dark:border-white/10">
-        <CollapsibleTrigger asChild>
-          <button
-            type="button"
-            className="w-full flex items-center justify-between px-4 py-3 bg-muted/25 hover:bg-muted/40 transition-colors text-start"
-          >
-            <div className="flex items-center gap-2.5">
-              <span className={cn("w-2 h-2 rounded-full", accentClass)} />
-              <h3 className="text-sm font-bold text-foreground">{title}</h3>
-              <Badge variant="secondary" className="text-xs font-bold tabular-nums">
-                {num(count)}
-              </Badge>
-            </div>
-            <ChevronDown
+  const renderCard = (item: UnifiedWorkItem, showApproveJump = false) => (
+    <div
+      key={item.uid}
+      onClick={() => (showApproveJump ? onOpenApprovalItem(item) : onInspectItem(item))}
+      className="group flex flex-col justify-between gap-3 rounded-xl border bg-background/80 hover:border-primary/40 hover:bg-accent/20 p-3.5 cursor-pointer transition-all"
+    >
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                pinToggleMutation.mutate(item);
+              }}
               className={cn(
-                "w-4 h-4 text-muted-foreground transition-transform",
-                open && "rotate-180"
+                "rounded-md p-1 transition-colors shrink-0",
+                item.overlay.pinnedToday
+                  ? "text-amber-500 hover:text-amber-600"
+                  : "text-muted-foreground/40 hover:text-amber-500"
               )}
-            />
-          </button>
-        </CollapsibleTrigger>
-        <CollapsibleContent>
-          <div className="p-3 space-y-2">
-            {list.length === 0 ? (
-              <p className="py-4 text-center text-xs text-muted-foreground">{emptyText}</p>
-            ) : (
-              list.map((it) => renderRow(it, showApproveJump))
+              title={
+                item.overlay.pinnedToday
+                  ? t("workspace.unpin_from_day")
+                  : t("workspace.pin_to_day")
+              }
+            >
+              <Star className={cn("w-4 h-4", item.overlay.pinnedToday && "fill-current")} />
+            </button>
+            <span
+              dir="ltr"
+              className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-mono font-bold text-foreground shrink-0"
+            >
+              {item.referenceNo}
+            </span>
+            {item.overlay.isRolledOverPin && (
+              <Badge
+                variant="outline"
+                className="text-[10px] font-bold bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30 shrink-0"
+              >
+                {t("my_day.rolled_over_badge")}
+              </Badge>
             )}
           </div>
-        </CollapsibleContent>
-      </Card>
-    </Collapsible>
+          {!showApproveJump && <StatusBadge status={item.status} />}
+        </div>
+
+        <h4 className="text-sm font-bold text-foreground line-clamp-2 leading-snug">
+          {item.title}
+        </h4>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <ModuleBadge module={item.module} isPersonal={item.isPersonal} />
+          {item.projectName && <span className="truncate font-medium">{item.projectName}</span>}
+          {item.overdueDays > 0 && (
+            <span className="font-bold text-red-600 dark:text-red-400">
+              {t("common.overdue_days", { days: item.overdueDays })}
+            </span>
+          )}
+          {item.commercial && (
+            <span className="font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+              {formatMoneySar(item.commercial.amount, t("common.sar"))}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-border/60">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <CriticalPathBadge impact={item.criticalPathImpact} />
+          <PriorityBadge priority={item.priority} />
+        </div>
+        {showApproveJump && (
+          <Button
+            size="sm"
+            className="h-7 text-xs font-bold"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenApprovalItem(item);
+            }}
+          >
+            {t("my_day.go_to_decision")}
+          </Button>
+        )}
+      </div>
+    </div>
   );
+
+  const sections: {
+    key: SectionKey;
+    title: string;
+    list: UnifiedWorkItem[];
+    emptyText: string;
+    accentDot: string;
+    activeCardClass: string;
+    pillHoverClass: string;
+    showApproveJump?: boolean;
+  }[] = [
+    {
+      key: "overdue",
+      title: t("my_day.section_overdue"),
+      list: overdueItems,
+      emptyText: t("my_day.section_overdue_empty"),
+      accentDot: "bg-red-500",
+      activeCardClass: "border-red-500/25",
+      pillHoverClass: "hover:border-red-500/40 hover:bg-red-500/5",
+    },
+    {
+      key: "approvals",
+      title: t("my_day.section_approvals"),
+      list: approvalItems,
+      emptyText: t("my_day.section_approvals_empty"),
+      accentDot: "bg-indigo-500",
+      activeCardClass: "border-indigo-500/25",
+      pillHoverClass: "hover:border-indigo-500/40 hover:bg-indigo-500/5",
+      showApproveJump: true,
+    },
+    {
+      key: "pinned",
+      title: t("my_day.section_due_pinned"),
+      list: pinnedItems,
+      emptyText: t("my_day.section_due_pinned_empty"),
+      accentDot: "bg-amber-500",
+      activeCardClass: "border-amber-500/25",
+      pillHoverClass: "hover:border-amber-500/40 hover:bg-amber-500/5",
+    },
+    {
+      key: "scheduled",
+      title: t("my_day.section_scheduled"),
+      list: scheduledItems,
+      emptyText: t("my_day.section_scheduled_empty"),
+      accentDot: "bg-sky-500",
+      activeCardClass: "border-sky-500/25",
+      pillHoverClass: "hover:border-sky-500/40 hover:bg-sky-500/5",
+    },
+  ];
+  const activeSec = sections.find((s) => s.key === activeSection) ?? sections[0];
 
   return (
     <div className="space-y-5">
@@ -388,51 +503,120 @@ export function MyDayTab({
             {t("my_day.clear_rolled_over", { count: payload.kpis.rolledOverPinsCount })}
           </Button>
         )}
+
+        <div className="inline-flex rounded-xl border bg-muted/40 p-1 gap-1 ms-auto">
+          <Button
+            size="sm"
+            variant={viewMode === "list" ? "default" : "ghost"}
+            className="h-7 px-2.5 text-xs"
+            onClick={() => handleViewModeChange("list")}
+            data-testid="button-myday-view-list"
+          >
+            <List className="w-3.5 h-3.5 me-1" />
+            {t("my_day.view_list")}
+          </Button>
+          <Button
+            size="sm"
+            variant={viewMode === "grid" ? "default" : "ghost"}
+            className="h-7 px-2.5 text-xs"
+            onClick={() => handleViewModeChange("grid")}
+            data-testid="button-myday-view-grid"
+          >
+            <LayoutGrid className="w-3.5 h-3.5 me-1" />
+            {t("my_day.view_grid")}
+          </Button>
+        </div>
       </Card>
 
-      {/* 4 Focused Collapsible Sections */}
-      <div className="space-y-4">
-        {renderSection(
-          t("my_day.section_overdue"),
-          overdueItems.length,
-          openOverdue,
-          setOpenOverdue,
-          overdueItems,
-          t("my_day.section_overdue_empty"),
-          "bg-red-500"
-        )}
+      {/* Side-by-side Section Pills + Morphing Pill-to-Card */}
+      <LayoutGroup id="my-day-sections">
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {sections
+              .filter((s) => s.key !== activeSection)
+              .map((sec) => (
+                <motion.button
+                  key={sec.key}
+                  type="button"
+                  layout
+                  layoutId={`myday-section-surface-${sec.key}`}
+                  style={{ borderRadius: 999 }}
+                  transition={morphTransition}
+                  onClick={() => setActiveSection(sec.key)}
+                  data-testid={`pill-myday-section-${sec.key}`}
+                  className={cn(
+                    "inline-flex items-center gap-2.5 border bg-card/90 px-4 py-2.5 shadow-xs transition-colors cursor-pointer",
+                    sec.pillHoverClass
+                  )}
+                >
+                  <motion.div
+                    layout="position"
+                    transition={morphTransition}
+                    className="flex items-center gap-2.5"
+                  >
+                    <span className={cn("w-2 h-2 rounded-full shrink-0", sec.accentDot)} />
+                    <span className="text-sm font-bold text-foreground whitespace-nowrap">
+                      {sec.title}
+                    </span>
+                    <Badge variant="secondary" className="text-xs font-bold tabular-nums">
+                      {num(sec.list.length)}
+                    </Badge>
+                  </motion.div>
+                </motion.button>
+              ))}
+          </div>
 
-        {renderSection(
-          t("my_day.section_approvals"),
-          approvalItems.length,
-          openApprovals,
-          setOpenApprovals,
-          approvalItems,
-          t("my_day.section_approvals_empty"),
-          "bg-indigo-500",
-          true
-        )}
+          <motion.div
+            key={activeSec.key}
+            layout
+            layoutId={`myday-section-surface-${activeSec.key}`}
+            style={{ borderRadius: 18 }}
+            transition={morphTransition}
+            data-testid={`card-myday-section-${activeSec.key}`}
+            className={cn(
+              "overflow-hidden border bg-card shadow-sm",
+              activeSec.activeCardClass
+            )}
+          >
+            <div className="px-4 py-3 bg-muted/25 border-b border-border/60 flex items-center justify-between gap-2">
+              <motion.div
+                layout="position"
+                transition={morphTransition}
+                className="flex items-center gap-2.5"
+              >
+                <span className={cn("w-2 h-2 rounded-full shrink-0", activeSec.accentDot)} />
+                <h3 className="text-sm font-bold text-foreground">{activeSec.title}</h3>
+                <Badge variant="secondary" className="text-xs font-bold tabular-nums">
+                  {num(activeSec.list.length)}
+                </Badge>
+              </motion.div>
+            </div>
 
-        {renderSection(
-          t("my_day.section_due_pinned"),
-          pinnedItems.length,
-          openPinned,
-          setOpenPinned,
-          pinnedItems,
-          t("my_day.section_due_pinned_empty"),
-          "bg-amber-500"
-        )}
-
-        {renderSection(
-          t("my_day.section_scheduled"),
-          scheduledItems.length,
-          openScheduled,
-          setOpenScheduled,
-          scheduledItems,
-          t("my_day.section_scheduled_empty"),
-          "bg-sky-500"
-        )}
-      </div>
+            <motion.div
+              key={`content-${activeSec.key}`}
+              initial={prefersReducedMotion ? false : { opacity: 0, filter: "blur(5px)" }}
+              animate={{ opacity: 1, filter: "blur(0px)" }}
+              transition={{ duration: 0.38, ease: [0.22, 1, 0.36, 1], delay: 0.12 }}
+            >
+              {activeSec.list.length === 0 ? (
+                <div className="p-3">
+                  <p className="py-4 text-center text-xs text-muted-foreground">
+                    {activeSec.emptyText}
+                  </p>
+                </div>
+              ) : viewMode === "grid" ? (
+                <div className="p-3 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                  {activeSec.list.map((it) => renderCard(it, activeSec.showApproveJump))}
+                </div>
+              ) : (
+                <div className="p-3 space-y-2">
+                  {activeSec.list.map((it) => renderRow(it, activeSec.showApproveJump))}
+                </div>
+              )}
+            </motion.div>
+          </motion.div>
+        </div>
+      </LayoutGroup>
     </div>
   );
 }

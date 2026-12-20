@@ -41,7 +41,7 @@ import {
   ChevronDown,
   Download
 } from "lucide-react";
-import ExcelJS from "exceljs";
+import type ExcelJS from "exceljs";
 
 const extractNcrSubject = (metadata: any) => {
   if (!metadata) return "";
@@ -889,7 +889,9 @@ export function ActivityTable({ projectId, activeTab: externalActiveTab, onTabCh
         return;
       }
 
-      const workbook = new ExcelJS.Workbook();
+      const excelMod = await import("exceljs");
+      const Excel = ((excelMod as unknown as { default?: typeof ExcelJS }).default ?? excelMod) as typeof ExcelJS;
+      const workbook = new Excel.Workbook();
       const worksheet = workbook.addWorksheet("Requests");
 
       // Define columns based on selection

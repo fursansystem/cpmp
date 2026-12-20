@@ -1,4 +1,9 @@
-import ExcelJS from "exceljs";
+import type ExcelJS from "exceljs";
+
+async function loadExcelJS(): Promise<typeof ExcelJS> {
+  const mod = await import("exceljs");
+  return ((mod as unknown as { default?: typeof ExcelJS }).default ?? mod) as typeof ExcelJS;
+}
 
 export interface ExcelSheetInput {
   name: string;
@@ -41,7 +46,8 @@ export async function downloadWorkbook(wb: ExcelJS.Workbook, filename: string): 
 }
 
 export async function exportSheetsToExcel(filename: string, sheets: ExcelSheetInput[]): Promise<void> {
-  const wb = new ExcelJS.Workbook();
+  const Excel = await loadExcelJS();
+  const wb = new Excel.Workbook();
   for (const s of sheets) {
     const ws = wb.addWorksheet(s.name.slice(0, 31));
     if (s.rows.length === 0) continue;
@@ -59,8 +65,8 @@ export async function exportSheetsToExcel(filename: string, sheets: ExcelSheetIn
 }
 
 export async function readExcelAsJson(file: File): Promise<Record<string, unknown>[]> {
-  const buffer = await file.arrayBuffer();
-  const wb = new ExcelJS.Workbook();
+  const [Excel, buffer] = await Promise.all([loadExcelJS(), file.arrayBuffer()]);
+  const wb = new Excel.Workbook();
   await wb.xlsx.load(buffer);
   const ws = wb.worksheets[0];
   if (!ws) return [];
@@ -95,8 +101,8 @@ export async function readExcelAsJson(file: File): Promise<Record<string, unknow
 }
 
 export async function readExcelAsMatrix(file: File): Promise<unknown[][]> {
-  const buffer = await file.arrayBuffer();
-  const wb = new ExcelJS.Workbook();
+  const [Excel, buffer] = await Promise.all([loadExcelJS(), file.arrayBuffer()]);
+  const wb = new Excel.Workbook();
   await wb.xlsx.load(buffer);
   const ws = wb.worksheets[0];
   if (!ws) return [];

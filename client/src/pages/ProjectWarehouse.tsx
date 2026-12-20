@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Suspense, lazy, useMemo, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useParams, useLocation } from "wouter";
 import {
@@ -42,7 +42,11 @@ import { StockAdjustmentDialog } from "@/components/warehouse/stock-adjustment-d
 import { StockTransferDialog } from "@/components/warehouse/stock-transfer-dialog";
 import { DeliveriesList } from "@/components/warehouse/deliveries-list";
 import { ApproverSettingsDialog } from "@/components/warehouse/approver-settings-dialog";
-import { ProjectWorkflowMatrixDialog } from "@/components/workflow/project-workflow-matrix-dialog";
+const ProjectWorkflowMatrixDialog = lazy(() =>
+  import("@/components/workflow/project-workflow-matrix-dialog").then((m) => ({
+    default: m.ProjectWorkflowMatrixDialog,
+  })),
+);
 import { WarehouseOverview } from "@/components/warehouse/warehouse-overview";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
@@ -634,7 +638,11 @@ export default function ProjectWarehouse() {
         </TabsContent>
       </Tabs>
 
-      <ProjectWorkflowMatrixDialog open={workflowOpen} onOpenChange={setWorkflowOpen} projectId={projectId || ""} />
+      {workflowOpen && (
+        <Suspense fallback={null}>
+          <ProjectWorkflowMatrixDialog open={workflowOpen} onOpenChange={setWorkflowOpen} projectId={projectId || ""} />
+        </Suspense>
+      )}
       <ApproverSettingsDialog open={approversOpen} onOpenChange={setApproversOpen} projectId={projectId || ""} />
       <MaterialIssueDialog open={issueOpen} onOpenChange={setIssueOpen} projectId={projectId || ""} warehouses={warehouses} />
       <StockAdjustmentDialog open={adjustOpen} onOpenChange={setAdjustOpen} projectId={projectId || ""} warehouses={warehouses} />

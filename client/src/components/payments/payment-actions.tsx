@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { Suspense, lazy, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Banknote, FilePlus2, HandCoins, Send } from "lucide-react";
@@ -12,9 +12,18 @@ import { BILL_REQUEST_LABELS, PAYMENT_ORDER_LABELS } from "@shared/payments";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
 import { RefLink } from "@/components/procurement/ref-link";
-import { CreateBillRequestDialog, type BillRequestPrefill } from "./bill-requests-tab";
-import { CreateOrderDialog } from "./orders-tab";
-import { FineDialog, type DeductionPrefill } from "./clearances-fines-tab";
+import type { BillRequestPrefill } from "./bill-requests-tab";
+import type { DeductionPrefill } from "./clearances-fines-tab";
+
+const CreateBillRequestDialog = lazy(() =>
+  import("./bill-requests-tab").then((m) => ({ default: m.CreateBillRequestDialog })),
+);
+const CreateOrderDialog = lazy(() =>
+  import("./orders-tab").then((m) => ({ default: m.CreateOrderDialog })),
+);
+const FineDialog = lazy(() =>
+  import("./clearances-fines-tab").then((m) => ({ default: m.FineDialog })),
+);
 import { PaymentDialog, PoCard, OpenDiscrepancyAlert, StatusBadge, errorMessage, fmtDate, getJson, getProjectPayPerms, invalidatePayments, money, paymentsQuery, type PaymentsContext, type PaymentsOverview } from "./payments-common";
 import type { OpenDeliveryDiscrepancy } from "@shared/payments";
 
@@ -34,8 +43,9 @@ export interface PaymentContext {
 
 export type PaymentMode = "bill" | "order" | "request";
 
-// Who the signed-in person is on this project, and the data the dialogs need. Shares the cache with the Payments page.
-export function usePaymentRoles(projectId: string) {
+// Who the signed-in person is on this project, and (only when a dialog actually needs it) the overview payload.
+export function usePaymentRoles(projectId: string, options?: { includeOverview?: boolean }) {
+  const includeOverview = options?.includeOverview ?? false;
   const { data: ctx } = useQuery<PaymentsContext>({
     queryKey: ["payments", "context"],
     queryFn: () => getJson("/api/payments/context"),
@@ -44,7 +54,7 @@ export function usePaymentRoles(projectId: string) {
   const { data: overview } = useQuery<PaymentsOverview>({
     queryKey: ["payments", "overview", projectId],
     queryFn: () => getJson(`/api/payments/overview?projectId=${projectId}`),
-    enabled: !!projectId && !!ctx,
+    enabled: includeOverview && !!projectId && !!ctx,
     meta: paymentsQuery,
   });
   const wf = ctx ? getProjectPayPerms(ctx, projectId || "all") : null;
@@ -59,16 +69,15 @@ export function usePaymentRoles(projectId: string) {
     canTransferRequest,
     // Backward-compatible mode: "accounting" when user can request originals or draft orders, otherwise "requester" if allowed
     mode: !ctx ? null : (canBillRequest || canOrderDraft) ? ("accounting" as const) : canTransferRequest ? ("requester" as const) : null,
-    ready: !!ctx && !!overview,
+    ready: includeOverview ? !!ctx && !!overview : !!ctx,
   };
 }
 
 // The dialog for one action, already filled with what the page knows
 export function PaymentActionDialog({ mode, context, onClose }: { mode: PaymentMode; context: PaymentContext; onClose: () => void }) {
-  const { ctx, overview } = usePaymentRoles(context.projectId);
+  const { ctx, overview } = usePaymentRoles(context.projectId, { includeOverview: mode === "order" });
   if (!ctx) return null;
   if (mode === "request") return <RequestTransferDialog ctx={ctx} context={context} onClose={onClose} />;
-  if (!overview) return null;
 
   if (mode === "bill") {
     const prefill: BillRequestPrefill = {
@@ -80,28 +89,35 @@ export function PaymentActionDialog({ mode, context, onClose }: { mode: PaymentM
       sourceType: context.sourceType,
       sourceId: context.sourceId,
     };
-    return <CreateBillRequestDialog ctx={ctx} defaultProjectId={context.projectId} open onClose={onClose} prefill={prefill} />;
+    return (
+      <Suspense fallback={null}>
+        <CreateBillRequestDialog ctx={ctx} defaultProjectId={context.projectId} open onClose={onClose} prefill={prefill} />
+      </Suspense>
+    );
   }
   if (mode === "order") {
+    if (!overview) return null;
     return (
-      <CreateOrderDialog
-        ctx={ctx}
-        defaultProjectId={context.projectId}
-        data={overview}
-        onClose={onClose}
-        draft={{
-          prefill: {
-            kind: "advance",
-            projectId: context.projectId,
-            purchaseOrderId: context.purchaseOrderId,
-            supplierId: context.supplierId,
-            payeeName: context.payeeName,
-            amount: context.amount,
-            sourceType: context.sourceType,
-            sourceId: context.sourceId,
-          },
-        }}
-      />
+      <Suspense fallback={null}>
+        <CreateOrderDialog
+          ctx={ctx}
+          defaultProjectId={context.projectId}
+          data={overview}
+          onClose={onClose}
+          draft={{
+            prefill: {
+              kind: "advance",
+              projectId: context.projectId,
+              purchaseOrderId: context.purchaseOrderId,
+              supplierId: context.supplierId,
+              payeeName: context.payeeName,
+              amount: context.amount,
+              sourceType: context.sourceType,
+              sourceId: context.sourceId,
+            },
+          }}
+        />
+      </Suspense>
     );
   }
   return null;
@@ -445,7 +461,7 @@ function RequestTransferDialog({ ctx, context, onClose }: { ctx: PaymentsContext
 // and the actions this person may take.
 export function PoPaymentsPanel({ projectId, poId, poNumber, supplierId, supplierName }: { projectId: string; poId: string; poNumber: string; supplierId?: string | null; supplierName?: string | null }) {
   const { t } = useTranslation("payments");
-  const { overview, mode } = usePaymentRoles(projectId);
+  const { overview, mode } = usePaymentRoles(projectId, { includeOverview: true });
   if (!overview) return null;
 
   const summary = overview.purchaseOrders.find((p) => p.id === poId) ?? null;
@@ -520,7 +536,11 @@ export function DeductionButton({ projectId, prefill, label, size = "sm" }: { pr
       <Button variant="outline" size={size} className="rounded-xl gap-1.5" onClick={() => setOpen(true)}>
         <HandCoins className="w-4 h-4" /> {label ?? t("fines.log_deduction")}
       </Button>
-      {open && <FineDialog ctx={ctx} defaultProjectId={projectId} row={null} orders={[]} onClose={() => setOpen(false)} onRequestPayment={() => setOpen(false)} prefill={prefill} />}
+      {open && (
+        <Suspense fallback={null}>
+          <FineDialog ctx={ctx} defaultProjectId={projectId} row={null} orders={[]} onClose={() => setOpen(false)} onRequestPayment={() => setOpen(false)} prefill={prefill} />
+        </Suspense>
+      )}
     </>
   );
 }

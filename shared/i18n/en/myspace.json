@@ -70,7 +70,9 @@
     "section_scheduled": "Scheduled Site Activities & Deliveries Today",
     "section_scheduled_empty": "No site inspections, unit handovers, or PO deliveries scheduled for today.",
     "go_to_decision": "Decide Now",
-    "open_approvals_desk": "Open Approvals Desk"
+    "open_approvals_desk": "Open Approvals Desk",
+    "view_list": "List",
+    "view_grid": "Grid"
   },
   "workspace": {
     "lens_my_tasks": "My Tasks",

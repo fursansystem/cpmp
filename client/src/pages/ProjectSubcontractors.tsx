@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Suspense, lazy, useMemo, useState } from "react";
 import { useParams, useLocation } from "wouter";
 import { useTranslation } from "react-i18next";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -58,7 +58,11 @@ import {
   type PaymentsContext,
   type PaymentsOverview,
 } from "@/components/payments/payments-common";
-import { ProjectWorkflowMatrixDialog } from "@/components/workflow/project-workflow-matrix-dialog";
+const ProjectWorkflowMatrixDialog = lazy(() =>
+  import("@/components/workflow/project-workflow-matrix-dialog").then((m) => ({
+    default: m.ProjectWorkflowMatrixDialog,
+  })),
+);
 import { resolveStageAccess, type WorkflowStagePermission } from "@shared/subcontractor-workflow";
 import { isStandingIpcOrderStatus } from "@shared/payments";
 import {
@@ -2652,12 +2656,16 @@ export default function ProjectSubcontractors() {
         warehouses={warehouses}
       />
 
-      <ProjectWorkflowMatrixDialog
-        open={workflowOpen}
-        onOpenChange={setWorkflowOpen}
-        projectId={projectId}
-        defaultTab="subcontractors"
-      />
+      {workflowOpen && (
+        <Suspense fallback={null}>
+          <ProjectWorkflowMatrixDialog
+            open={workflowOpen}
+            onOpenChange={setWorkflowOpen}
+            projectId={projectId}
+            defaultTab="subcontractors"
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

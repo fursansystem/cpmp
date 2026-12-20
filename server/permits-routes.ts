@@ -24,6 +24,7 @@ import {
   permitTransactions,
   permitTransactionSteps,
   tasks,
+  teamMembers,
   users,
   type PermitTransaction,
   type Project,
@@ -32,6 +33,7 @@ import { PermitPermissions, ProjectPermissions, type PermissionUser } from "@sha
 import {
   addDays,
   addMonths,
+  OPEN_PERMIT,
   PERMIT_CATEGORIES,
   PERMIT_KINDS,
   PERMIT_STATUS_LABELS,
@@ -48,7 +50,12 @@ import {
 import { permitsService } from "./permits-service";
 import { enumLabel, translate } from "@shared/i18n";
 
-type CurrentUser = { user: PermissionUser; orgId: string | null; teamMemberIds: string[] };
+type CurrentUser = {
+  user: PermissionUser;
+  orgId: string | null;
+  teamMemberIds: string[];
+  teamMemberPositions?: (string | null)[];
+};
 
 interface Deps {
   getCurrentUserWithOrg: (req: Request) => Promise<CurrentUser | null>;
@@ -316,11 +323,11 @@ export function registerPermitsRoutes(app: Express, deps: Deps) {
 
   const isAccounting = async (cu: CurrentUser) => {
     if (["super_admin", "developer_admin"].includes(cu.user.role)) return true;
-    for (const id of cu.teamMemberIds) {
-      const member = await storage.getTeamMember(id);
-      if (ACCOUNTANT_TITLES.has(member?.position?.trim().toLowerCase() ?? "")) return true;
-    }
-    return false;
+    if (cu.teamMemberIds.length === 0) return false;
+    const positions = cu.teamMemberPositions
+      ? cu.teamMemberPositions
+      : (await db.select({ position: teamMembers.position }).from(teamMembers).where(inArray(teamMembers.id, cu.teamMemberIds))).map((m) => m.position);
+    return positions.some((pos) => ACCOUNTANT_TITLES.has(pos?.trim().toLowerCase() ?? ""));
   };
 
   const after = (tx: { id: string; projectId: string }, ctx: Ctx) => {
@@ -391,6 +398,69 @@ export function registerPermitsRoutes(app: Express, deps: Deps) {
       };
     });
   };
+
+  app.get(`${base}/project-card-summary`, async (req, res) => {
+    try {
+      const projectId = typeof req.query.projectId === "string" ? req.query.projectId.trim() : "";
+      if (!projectId) return res.status(400).json({ error: "projectId is required" });
+
+      const [cu, project] = await Promise.all([
+        deps.getCurrentUserWithOrg(req),
+        storage.getProject(projectId),
+      ]);
+      if (!cu) return res.status(401).json({ error: "Authentication required" });
+      if (!project || !ProjectPermissions.canView(cu.user, projectRef(project), cu.orgId)) {
+        return res.status(404).json({ error: "Project not found" });
+      }
+
+      const isDeveloper = PermitPermissions.isDeveloper(cu.user, projectRef(project), cu.orgId);
+      const [rows, assignedSteps] = await Promise.all([
+        db
+          .select({
+            id: permitTransactions.id,
+            status: permitTransactions.status,
+            dueDate: permitTransactions.dueDate,
+            expiryDate: permitTransactions.expiryDate,
+            feeAmount: permitTransactions.feeAmount,
+            feePaid: permitTransactions.feePaid,
+            renewalLeadDays: permitTransactions.renewalLeadDays,
+            assigneeUserId: permitTransactions.assigneeUserId,
+          })
+          .from(permitTransactions)
+          .where(eq(permitTransactions.projectId, projectId)),
+        isDeveloper
+          ? Promise.resolve([] as { transactionId: string }[])
+          : db
+              .select({ transactionId: permitTransactionSteps.transactionId })
+              .from(permitTransactionSteps)
+              .where(
+                and(
+                  eq(permitTransactionSteps.projectId, projectId),
+                  eq(permitTransactionSteps.assigneeUserId, cu.user.id),
+                ),
+              ),
+      ]);
+
+      const assignedTxIds = isDeveloper ? null : new Set(assignedSteps.map((s) => s.transactionId));
+      const visible = isDeveloper
+        ? rows
+        : rows.filter((r) => r.assigneeUserId === cu.user.id || assignedTxIds!.has(r.id));
+
+      const todayIso = today();
+      const openSet = OPEN_PERMIT as readonly string[];
+      let open = 0;
+      let attention = 0;
+      for (const t of visible) {
+        if (openSet.includes(t.status)) open += 1;
+        if (permitAttention(t, todayIso)) attention += 1;
+      }
+
+      res.json({ open, attention });
+    } catch (error) {
+      console.error("[Permits] project-card-summary error:", error);
+      deps.handleError(res, error);
+    }
+  });
 
   app.get(`${base}/overview`, route(async (req, res, ctx) => {
     const requested = typeof req.query.projectId === "string" && req.query.projectId ? [projectOf(ctx, req.query.projectId).id] : Array.from(ctx.projectIds);

@@ -6,6 +6,7 @@ import { Building2, MapPin, ClipboardList, Calendar, MoreVertical, Pencil, Trash
 import { format } from "@/lib/date-format";
 import { useLocation } from "wouter";
 import { cn } from "@/lib/utils";
+import { preloadRoute } from "@/lib/route-preloader";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -60,6 +61,7 @@ export function ProjectCard({
   return (
     <Card
       className="hover-elevate cursor-pointer rounded-[1.5rem] border-none shadow-xl bg-white dark:bg-muted/5 overflow-hidden transition-all duration-500 hover:scale-[1.02] hover:shadow-2xl"
+      onPointerEnter={() => preloadRoute(`/projects/${id}`)}
       onClick={() => navigate(`/projects/${id}`)}
       data-testid={`card-project-${id}`}
     >

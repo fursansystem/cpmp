@@ -70,7 +70,9 @@
     "section_scheduled": "فحوصات الموقع والتوريدات المجدولة اليوم",
     "section_scheduled_empty": "لا توجد فحوصات موقع أو معاينات تسليم أو توريدات مجدولة بتاريخ اليوم.",
     "go_to_decision": "اتخاذ القرار",
-    "open_approvals_desk": "فتح مكتب الاعتمادات"
+    "open_approvals_desk": "فتح مكتب الاعتمادات",
+    "view_list": "قائمة",
+    "view_grid": "شبكي"
   },
   "workspace": {
     "lens_my_tasks": "مهامي",

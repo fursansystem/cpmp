@@ -1,10 +1,11 @@
-import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import { db } from "./db";
 import { storage } from "./storage";
 import { ensureMySpaceStage1Schema } from "../migrate_my_space_stage1";
 import {
   approvalAttestations,
   deliveries,
+  inventoryApproverPositions,
   materialIssues,
   organizationInvitations,
   paymentBillRequests,
@@ -14,6 +15,7 @@ import {
   paymentSubcontractorCertificates,
   permitTransactions,
   permitTransactionSteps,
+  positions,
   progressPaymentCertificates,
   purchaseOrders,
   requestPurposes,
@@ -212,7 +214,58 @@ async function loadOrgColleagues(userId: string, orgId: string | null): Promise<
   return Array.from(seen.values()).sort((a, b) => (a.nameAr || a.name).localeCompare(b.nameAr || b.name));
 }
 
+const STAGE1_CACHE_TTL_MS = 8_000;
+const BADGE_REUSE_TTL_MS = 30_000;
+
+const inFlightPayloads = new Map<string, Promise<MySpaceStage1Payload>>();
+const payloadCache = new Map<string, { payload: MySpaceStage1Payload; expiresAt: number; computedAt: number }>();
+
+export function invalidateMySpaceCache(): void {
+  payloadCache.clear();
+}
+
 export async function buildMySpaceStage1Payload(
+  cu: MySpaceCurrentUser,
+  options?: { projectId?: string | null; forceRefresh?: boolean }
+): Promise<MySpaceStage1Payload> {
+  const projectKey =
+    options?.projectId && options.projectId !== "all" ? options.projectId : "all";
+  const cacheKey = `${cu.user.id}:${projectKey}`;
+  const nowCheck = Date.now();
+
+  if (!options?.forceRefresh) {
+    const cached = payloadCache.get(cacheKey);
+    if (cached && cached.expiresAt > nowCheck) {
+      return cached.payload;
+    }
+  }
+
+  const existingFlight = inFlightPayloads.get(cacheKey);
+  if (existingFlight && !options?.forceRefresh) {
+    return existingFlight;
+  }
+
+  const flight = computeMySpaceStage1Payload(cu, options)
+    .then((payload) => {
+      const doneAt = Date.now();
+      payloadCache.set(cacheKey, {
+        payload,
+        computedAt: doneAt,
+        expiresAt: doneAt + STAGE1_CACHE_TTL_MS,
+      });
+      return payload;
+    })
+    .finally(() => {
+      if (inFlightPayloads.get(cacheKey) === flight) {
+        inFlightPayloads.delete(cacheKey);
+      }
+    });
+
+  inFlightPayloads.set(cacheKey, flight);
+  return flight;
+}
+
+async function computeMySpaceStage1Payload(
   cu: MySpaceCurrentUser,
   options?: { projectId?: string | null }
 ): Promise<MySpaceStage1Payload> {
@@ -223,10 +276,12 @@ export async function buildMySpaceStage1Payload(
   const todayIso = isoDay(now);
 
   const [
-    userRecord,
-    allUsers,
-    allTeamMembers,
+    userRows,
+    myMembers,
     allPositions,
+    allTypes,
+    allSteps,
+    allTransitions,
     visibleProjects,
     buckets,
     colleagues,
@@ -234,10 +289,23 @@ export async function buildMySpaceStage1Payload(
     delegationRows,
     attestationRows,
   ] = await Promise.all([
-    storage.getUser(me),
-    storage.getAllUsers(),
-    storage.getAllTeamMembers(),
+    db
+      .select({
+        fullName: users.fullName,
+        fullNameArabic: users.fullNameArabic,
+        username: users.username,
+        signature: users.signature,
+      })
+      .from(users)
+      .where(eq(users.id, me))
+      .limit(1),
+    cu.teamMemberIds.length > 0
+      ? db.select().from(teamMembers).where(inArray(teamMembers.id, cu.teamMemberIds))
+      : Promise.resolve([]),
     storage.getAllPositions(),
+    storage.getAllRequestTypes(),
+    storage.getAllWorkflowSteps(),
+    db.select().from(workflowTransitions),
     loadVisibleProjects(cu),
     ensureUserDefaultBuckets(me),
     loadOrgColleagues(me, cu.orgId),
@@ -245,21 +313,45 @@ export async function buildMySpaceStage1Payload(
     db
       .select()
       .from(workDelegations)
-      .where(inArray(workDelegations.status, ["active", "review_submitted"]))
+      .where(
+        and(
+          inArray(workDelegations.status, ["active", "review_submitted"]),
+          ...(cu.orgId
+            ? [or(eq(workDelegations.organizationId, cu.orgId), sql`${workDelegations.organizationId} IS NULL`)]
+            : [])
+        )
+      )
       .orderBy(desc(workDelegations.updatedAt)),
     db
-      .select()
+      .select({
+        id: approvalAttestations.id,
+        entityType: approvalAttestations.entityType,
+        entityId: approvalAttestations.entityId,
+        attestationMode: approvalAttestations.attestationMode,
+        signatoryUserId: approvalAttestations.signatoryUserId,
+        accountablePrincipalUserId: approvalAttestations.accountablePrincipalUserId,
+        payloadSha256: approvalAttestations.payloadSha256,
+        hasSignatureImage: sql<boolean>`(${approvalAttestations.signatureSnapshotUrl} IS NOT NULL AND ${approvalAttestations.signatureSnapshotUrl} <> '')`,
+        signedAt: approvalAttestations.signedAt,
+      })
       .from(approvalAttestations)
       .orderBy(desc(approvalAttestations.signedAt))
       .limit(500),
   ]);
 
-  const userNameById = new Map(
-    allUsers.map((u) => [u.id, u.fullNameArabic || u.fullName || u.username])
+  const userRecord = userRows[0];
+  const userNameById = new Map<string, string>();
+  if (userRecord) {
+    userNameById.set(me, userRecord.fullNameArabic || userRecord.fullName || userRecord.username);
+  }
+  for (const col of colleagues) {
+    userNameById.set(col.userId, col.nameAr || col.name);
+  }
+  const memberById = new Map<string, { id: string; name: string; nameArabic: string | null }>(
+    myMembers.map((m) => [m.id, { id: m.id, name: m.name, nameArabic: m.nameArabic ?? null }])
   );
-  const memberById = new Map(allTeamMembers.map((m) => [m.id, m]));
-  const myMembers = allTeamMembers.filter((tm) => cu.teamMemberIds.includes(tm.id));
   const myTitles = myMembers.map((tm) => tm.position?.trim().toLowerCase() ?? "").filter(Boolean);
+  const myTitlesSet = new Set(myTitles);
 
   const isAdminRole = ["super_admin", "org_admin", "developer_admin"].includes(cu.user.role);
   const isProjectManager = myTitles.some((t) => isProjectManagerPosition(t));
@@ -290,18 +382,6 @@ export async function buildMySpaceStage1Payload(
         .sort((a, b) => a.name.localeCompare(b.name));
   const projectIds = scopedProjects.map((p) => p.id);
   const projectById = new Map(visibleProjects.map((p) => [p.id, p]));
-
-  // Preload workflow matrix permissions & warehouse issue approver status per project
-  const [wfPermsEntries, whApproverEntries] = await Promise.all([
-    Promise.all(
-      projectIds.map(async (pid) => [pid, await storage.getProjectWorkflowPermissions(me, pid)] as const)
-    ),
-    Promise.all(
-      projectIds.map(async (pid) => [pid, await storage.canUserApproveIssues(me, pid)] as const)
-    ),
-  ]);
-  const wfPermsByProject = new Map(wfPermsEntries);
-  const whApproverByProject = new Map(whApproverEntries);
 
   // Maps for overlays, delegations, and attestations keyed by `${entityType}:${entityId}`
   const overlayByUid = new Map(
@@ -385,7 +465,7 @@ export async function buildMySpaceStage1Payload(
         ? userNameById.get(a.accountablePrincipalUserId) || null
         : null,
       payloadSha256: a.payloadSha256,
-      hasSignatureImage: Boolean(a.signatureSnapshotUrl),
+      hasSignatureImage: Boolean(a.hasSignatureImage),
       signedAt: a.signedAt.toISOString(),
     };
   };
@@ -396,22 +476,40 @@ export async function buildMySpaceStage1Payload(
   };
 
   // =========================================================================
-  // PARALLEL MODULE QUERIES (11 SOURCES)
+  // PARALLEL MODULE & BATCH PERMISSION QUERIES (SINGLE WAVE)
   // =========================================================================
   const hasProjects = projectIds.length > 0;
   const inProj = (col: any) => (hasProjects ? inArray(col, projectIds) : sql`false`);
 
-  const [allTypes, allSteps, allTransitions] = await Promise.all([
-    storage.getAllRequestTypes(),
-    storage.getAllWorkflowSteps(),
-    db.select().from(workflowTransitions),
-  ]);
   const typeById = new Map(allTypes.map((t) => [t.id, t]));
   const stepById = new Map(allSteps.map((s) => [s.id, s]));
   const positionByTitle = new Map(allPositions.map((p) => [p.titleEnglish, p]));
-  const reqVisibility = hasProjects ? await requestVisibilityClauses(cu.user, allTypes) : [];
+  const reqVisibility = hasProjects
+    ? await requestVisibilityClauses(cu.user, allTypes, {
+        userTeamMembersList: myMembers,
+        allPositions,
+      })
+    : [];
+
+  const todayStart = new Date(`${todayIso}T00:00:00.000Z`);
+  const activeOrCompletedTodayReq = or(
+    notInArray(requests.currentStatus, ["Closed", "Resolved"]),
+    gte(requests.updatedAt, todayIso)
+  );
+
+  const taskScopeSql = personalOnly
+    ? eq(tasks.createdBy, me)
+    : cu.orgId
+    ? cu.user.role === "super_admin"
+      ? or(eq(tasks.createdBy, me), eq(tasks.organizationId, cu.orgId), sql`${tasks.organizationId} IS NULL`)
+      : or(eq(tasks.createdBy, me), eq(tasks.organizationId, cu.orgId))
+    : cu.user.role === "super_admin"
+    ? sql`true`
+    : eq(tasks.createdBy, me);
 
   const [
+    wfPermsRecord,
+    invApproverRows,
     taskRows,
     requestRows,
     requestPurposeRows,
@@ -433,13 +531,38 @@ export async function buildMySpaceStage1Payload(
     handoverRows,
     invitationRows,
   ] = await Promise.all([
-    // 1. Tasks (exclude permit_step mirror rows to avoid duplication with permit_transaction_steps)
+    // Batch workflow matrix permissions across all visible projects in one shot
+    hasProjects
+      ? storage.getProjectsWorkflowPermissions(me, projectIds)
+      : Promise.resolve({} as Awaited<ReturnType<typeof storage.getProjectsWorkflowPermissions>>),
+
+    // Batch warehouse issue approver check across all visible projects in one shot
+    hasProjects && cu.user.role !== "super_admin" && myTitlesSet.size > 0
+      ? db
+          .select({
+            projectId: inventoryApproverPositions.projectId,
+            titleEnglish: positions.titleEnglish,
+            titleArabic: positions.titleArabic,
+          })
+          .from(inventoryApproverPositions)
+          .innerJoin(positions, eq(inventoryApproverPositions.positionId, positions.id))
+          .where(inArray(inventoryApproverPositions.projectId, projectIds))
+      : Promise.resolve([]),
+
+    // 1. Tasks (scoped in SQL to viewer/org, excluding permit_step mirror rows and older completed tasks)
     db
       .select()
       .from(tasks)
-      .where(or(sql`${tasks.sourceType} IS NULL`, ne(tasks.sourceType, "permit_step"))),
+      .where(
+        and(
+          or(sql`${tasks.sourceType} IS NULL`, ne(tasks.sourceType, "permit_step")),
+          or(ne(tasks.status, "completed"), gte(tasks.completedAt, todayStart)),
+          taskScopeSql,
+          ...(projectFilter ? [eq(tasks.projectId, projectFilter)] : [])
+        )
+      ),
 
-    // 2. Engineering Requests
+    // 2. Engineering Requests (active + closed/resolved today only)
     hasProjects
       ? db
           .select({
@@ -463,7 +586,7 @@ export async function buildMySpaceStage1Payload(
           })
           .from(requests)
           .leftJoin(requestRevisions, eq(requests.currentRevisionId, requestRevisions.id))
-          .where(and(eq(requests.is_deleted, false), inProj(requests.projectId), ...reqVisibility))
+          .where(and(eq(requests.is_deleted, false), inProj(requests.projectId), activeOrCompletedTodayReq, ...reqVisibility))
       : Promise.resolve([]),
 
     hasProjects
@@ -471,7 +594,7 @@ export async function buildMySpaceStage1Payload(
           .select({ revisionId: requestPurposes.revisionId, purposeId: requestPurposes.purposeId })
           .from(requestPurposes)
           .innerJoin(requests, eq(requests.currentRevisionId, requestPurposes.revisionId))
-          .where(and(eq(requests.is_deleted, false), inProj(requests.projectId)))
+          .where(and(eq(requests.is_deleted, false), inProj(requests.projectId), activeOrCompletedTodayReq))
       : Promise.resolve([]),
 
     hasProjects
@@ -482,11 +605,11 @@ export async function buildMySpaceStage1Payload(
           })
           .from(requestStatusHistory)
           .innerJoin(requests, eq(requests.currentRevisionId, requestStatusHistory.revisionId))
-          .where(and(eq(requests.is_deleted, false), inProj(requests.projectId)))
+          .where(and(eq(requests.is_deleted, false), inProj(requests.projectId), activeOrCompletedTodayReq))
           .groupBy(requestStatusHistory.revisionId)
       : Promise.resolve([]),
 
-    // 3. Snag Items
+    // 3. Snag Items (active + closed today only)
     hasProjects
       ? db
           .select({
@@ -496,15 +619,20 @@ export async function buildMySpaceStage1Payload(
           })
           .from(snagItems)
           .innerJoin(snagLists, eq(snagItems.snagListId, snagLists.id))
-          .where(inProj(snagLists.projectId))
+          .where(and(inProj(snagLists.projectId), or(ne(snagItems.status, "closed"), gte(snagItems.closedAt, todayStart))))
       : Promise.resolve([]),
 
-    // 4. Progress Matrix Payment Certificates
+    // 4. Progress Matrix Payment Certificates (exclude historically paid)
     hasProjects
       ? db
           .select()
           .from(progressPaymentCertificates)
-          .where(inProj(progressPaymentCertificates.projectId))
+          .where(
+            and(
+              inProj(progressPaymentCertificates.projectId),
+              or(ne(progressPaymentCertificates.status, "paid"), gte(progressPaymentCertificates.approvedAt, todayStart))
+            )
+          )
       : Promise.resolve([]),
 
     // 5a. Subcontractor Variation Orders (hidden from Consultants)
@@ -530,28 +658,51 @@ export async function buildMySpaceStage1Payload(
           )
       : Promise.resolve([]),
 
-    // 5b. Subcontractor IPCs (hidden from Consultants)
+    // 5b. Subcontractor IPCs (hidden from Consultants; exclude historically paid)
     hasProjects && !isConsultant
       ? db
           .select()
           .from(paymentSubcontractorCertificates)
-          .where(inProj(paymentSubcontractorCertificates.projectId))
+          .where(
+            and(
+              inProj(paymentSubcontractorCertificates.projectId),
+              ne(paymentSubcontractorCertificates.status, "cancelled"),
+              or(ne(paymentSubcontractorCertificates.status, "paid"), gte(paymentSubcontractorCertificates.approvedAt, todayStart))
+            )
+          )
       : Promise.resolve([]),
 
-    // 5c. Subcontractor Chargebacks (hidden from Consultants)
+    // 5c. Subcontractor Chargebacks (hidden from Consultants; exclude historically applied/converted)
     hasProjects && !isConsultant
       ? db
           .select()
           .from(paymentChargebacks)
-          .where(inProj(paymentChargebacks.projectId))
+          .where(
+            and(
+              inProj(paymentChargebacks.projectId),
+              ne(paymentChargebacks.status, "cancelled"),
+              or(notInArray(paymentChargebacks.status, ["applied", "converted"]), gte(paymentChargebacks.approvedAt, todayStart))
+            )
+          )
       : Promise.resolve([]),
 
-    // 6a. RFQs
-    hasProjects ? db.select().from(rfqs).where(inProj(rfqs.projectId)) : Promise.resolve([]),
-
-    // 6b. Purchase Orders
+    // 6a. RFQs (active only)
     hasProjects
-      ? db.select().from(purchaseOrders).where(inProj(purchaseOrders.projectId))
+      ? db.select().from(rfqs).where(and(inProj(rfqs.projectId), notInArray(rfqs.status, ["cancelled", "awarded", "closed"])))
+      : Promise.resolve([]),
+
+    // 6b. Purchase Orders (active + completed/approved today only)
+    hasProjects
+      ? db
+          .select()
+          .from(purchaseOrders)
+          .where(
+            and(
+              inProj(purchaseOrders.projectId),
+              ne(purchaseOrders.status, "cancelled"),
+              or(ne(purchaseOrders.status, "completed"), gte(purchaseOrders.approvedAt, todayStart))
+            )
+          )
       : Promise.resolve([]),
 
     // 6c. Open Delivery Discrepancies
@@ -577,34 +728,73 @@ export async function buildMySpaceStage1Payload(
           .where(and(inProj(materialIssues.projectId), eq(materialIssues.status, "pending_approval")))
       : Promise.resolve([]),
 
-    // 8a. Bill Requests (hidden from Consultants)
+    // 8a. Bill Requests (hidden from Consultants; exclude historically received)
     hasProjects && !isConsultant
-      ? db.select().from(paymentBillRequests).where(inProj(paymentBillRequests.projectId))
+      ? db
+          .select()
+          .from(paymentBillRequests)
+          .where(
+            and(
+              inProj(paymentBillRequests.projectId),
+              ne(paymentBillRequests.status, "cancelled"),
+              or(ne(paymentBillRequests.status, "received"), gte(paymentBillRequests.receivedAt, todayStart))
+            )
+          )
       : Promise.resolve([]),
 
-    // 8b. Payment Orders (hidden from Consultants)
+    // 8b. Payment Orders (hidden from Consultants; exclude historically paid)
     hasProjects && !isConsultant
-      ? db.select().from(paymentOrders).where(inProj(paymentOrders.projectId))
+      ? db
+          .select()
+          .from(paymentOrders)
+          .where(
+            and(
+              inProj(paymentOrders.projectId),
+              ne(paymentOrders.status, "cancelled"),
+              or(
+                ne(paymentOrders.status, "paid"),
+                gte(paymentOrders.paidAt, todayStart),
+                gte(paymentOrders.approvedAt, todayStart)
+              )
+            )
+          )
       : Promise.resolve([]),
 
-    // 8c. Fines & Waiver Requests (hidden from Consultants)
+    // 8c. Fines & Waiver Requests (hidden from Consultants; active only)
     hasProjects && !isConsultant
-      ? db.select().from(paymentFines).where(inProj(paymentFines.projectId))
+      ? db.select().from(paymentFines).where(and(inProj(paymentFines.projectId), notInArray(paymentFines.status, ["cancelled", "paid", "waived"])))
       : Promise.resolve([]),
 
-    // 9a. Permit Transactions
+    // 9a. Permit Transactions (keep completed so permitAttention still catches expired/expiring licences)
     hasProjects
-      ? db.select().from(permitTransactions).where(inProj(permitTransactions.projectId))
+      ? db.select().from(permitTransactions).where(and(inProj(permitTransactions.projectId), notInArray(permitTransactions.status, ["cancelled", "rejected"])))
       : Promise.resolve([]),
 
-    // 9b. Permit Transaction Steps
+    // 9b. Permit Transaction Steps (active + done/skipped today only)
     hasProjects
-      ? db.select().from(permitTransactionSteps).where(inProj(permitTransactionSteps.projectId))
+      ? db
+          .select()
+          .from(permitTransactionSteps)
+          .where(
+            and(
+              inProj(permitTransactionSteps.projectId),
+              or(notInArray(permitTransactionSteps.status, ["done", "skipped"]), gte(permitTransactionSteps.completedAt, todayStart))
+            )
+          )
       : Promise.resolve([]),
 
-    // 10. Unit Handovers (strictly gated by HandoverPermissions)
+    // 10. Unit Handovers (strictly gated by HandoverPermissions; active + handed over today only)
     hasProjects && canAccessHandover
-      ? db.select().from(unitHandovers).where(inProj(unitHandovers.projectId))
+      ? db
+          .select()
+          .from(unitHandovers)
+          .where(
+            and(
+              inProj(unitHandovers.projectId),
+              ne(unitHandovers.status, "cancelled"),
+              or(ne(unitHandovers.status, "handed_over"), gte(unitHandovers.completedAt, todayStart))
+            )
+          )
       : Promise.resolve([]),
 
     // 11. Project Organization Invitations
@@ -620,6 +810,106 @@ export async function buildMySpaceStage1Payload(
           )
       : Promise.resolve([]),
   ]);
+
+  const wfPermsByProject = new Map(Object.entries(wfPermsRecord));
+  const whApproverByProject = new Map<string, boolean>();
+  if (cu.user.role === "super_admin") {
+    for (const pid of projectIds) whApproverByProject.set(pid, true);
+  } else {
+    for (const row of invApproverRows) {
+      const en = row.titleEnglish?.trim().toLowerCase();
+      const ar = row.titleArabic?.trim().toLowerCase();
+      if ((en && myTitlesSet.has(en)) || (ar && myTitlesSet.has(ar))) {
+        whApproverByProject.set(row.projectId, true);
+      }
+    }
+  }
+
+  // Resolve only the missing user names & assigned team member names actually referenced (no Base64 signature/avatar blobs!)
+  const missingUserIds = new Set<string>();
+  const addUserId = (id: string | null | undefined) => {
+    if (id && !userNameById.has(id)) missingUserIds.add(id);
+  };
+  for (const d of Array.from(delegationByUid.values())) {
+    addUserId(d.accountableUserId);
+    addUserId(d.delegateUserId);
+  }
+  for (const a of Array.from(attestationByUid.values())) {
+    addUserId(a.signatoryUserId);
+    addUserId(a.accountablePrincipalUserId);
+  }
+  for (const t of taskRows) {
+    addUserId(t.assigneeUserId);
+    addUserId(t.createdBy);
+  }
+  for (const r of requestRows) addUserId(r.createdBy);
+  for (const row of snagRows) {
+    addUserId(row.item.createdBy);
+    addUserId(row.item.raisedBy);
+  }
+  for (const c of progressCertRows) {
+    addUserId(c.submittedBy);
+    addUserId(c.createdBy);
+  }
+  for (const row of subVoRows) addUserId(row.item.createdBy);
+  for (const sc of subCertRows) addUserId(sc.createdBy);
+  for (const cb of chargebackRows) addUserId(cb.createdBy);
+  for (const rfq of rfqRows) addUserId(rfq.createdBy);
+  for (const po of poRows) addUserId(po.createdBy);
+  for (const mi of materialIssueRows) addUserId(mi.createdBy);
+  for (const br of billRequestRows) {
+    addUserId(br.submittedBy);
+    addUserId(br.requestedBy);
+  }
+  for (const po of paymentOrderRows) addUserId(po.createdBy);
+  for (const f of fineRows) {
+    addUserId(f.waiverRequestedBy);
+    addUserId(f.createdBy);
+  }
+  for (const s of permitStepRows) addUserId(s.assigneeUserId);
+  for (const tx of permitTxRows) addUserId(tx.assigneeUserId);
+  for (const ho of handoverRows) addUserId(ho.createdBy);
+  for (const inv of invitationRows) addUserId(inv.invitedByUserId);
+
+  const missingMemberIds = new Set<string>();
+  for (const t of taskRows) {
+    if (t.assignedTo && !memberById.has(t.assignedTo)) missingMemberIds.add(t.assignedTo);
+  }
+  for (const row of snagRows) {
+    if (row.item.assignedTo && !memberById.has(row.item.assignedTo)) missingMemberIds.add(row.item.assignedTo);
+  }
+
+  if (missingUserIds.size > 0 || missingMemberIds.size > 0) {
+    const [fetchedUsers, fetchedMembers] = await Promise.all([
+      missingUserIds.size > 0
+        ? db
+            .select({
+              id: users.id,
+              fullName: users.fullName,
+              fullNameArabic: users.fullNameArabic,
+              username: users.username,
+            })
+            .from(users)
+            .where(inArray(users.id, Array.from(missingUserIds)))
+        : Promise.resolve([]),
+      missingMemberIds.size > 0
+        ? db
+            .select({
+              id: teamMembers.id,
+              name: teamMembers.name,
+              nameArabic: teamMembers.nameArabic,
+            })
+            .from(teamMembers)
+            .where(inArray(teamMembers.id, Array.from(missingMemberIds)))
+        : Promise.resolve([]),
+    ]);
+    for (const u of fetchedUsers) {
+      userNameById.set(u.id, u.fullNameArabic || u.fullName || u.username);
+    }
+    for (const m of fetchedMembers) {
+      memberById.set(m.id, { id: m.id, name: m.name, nameArabic: m.nameArabic ?? null });
+    }
+  }
 
   const items: UnifiedWorkItem[] = [];
 
@@ -2212,6 +2502,15 @@ export async function getMySpaceBadgeCount(cu: MySpaceCurrentUser): Promise<{
   pendingApprovals: number;
   overdueCount: number;
 }> {
+  const cacheKey = `${cu.user.id}:all`;
+  const cached = payloadCache.get(cacheKey);
+  if (cached && Date.now() - cached.computedAt < BADGE_REUSE_TTL_MS) {
+    return {
+      urgentCount: cached.payload.kpis.pendingApprovals + cached.payload.kpis.overdueOrSlaBreached,
+      pendingApprovals: cached.payload.kpis.pendingApprovals,
+      overdueCount: cached.payload.kpis.overdueOrSlaBreached,
+    };
+  }
   const payload = await buildMySpaceStage1Payload(cu);
   return {
     urgentCount: payload.kpis.pendingApprovals + payload.kpis.overdueOrSlaBreached,

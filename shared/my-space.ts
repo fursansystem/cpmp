@@ -106,8 +106,7 @@ export type WorkspaceLens =
   | "waiting_for_me"
   | "in_progress"
   | "waiting_on_others"
-  | "delegated"
-  | "completed";
+  | "delegated";
 
 // Site & material inspection request types that require filling checklists / review codes on /requests/:id
 export const CHECKLIST_GATED_REQUEST_CODES = new Set(["WIR", "MIR", "MAR", "SSR"]);

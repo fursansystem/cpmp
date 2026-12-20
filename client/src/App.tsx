@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useRef } from "react";
+import React, { Suspense, useEffect, useRef, useState } from "react";
 import { Switch, Route, useLocation } from "wouter";
 import { queryClient } from "./lib/queryClient";
 import { useQuery, defaultShouldDehydrateQuery } from "@tanstack/react-query";
@@ -13,60 +13,76 @@ import { LoginSummary } from "@/components/login-summary";
 import { ThemeProvider } from "@/components/theme-provider";
 import { LanguageProvider } from "@/lib/language-provider";
 import { AuthProvider, RequireAuth, useAuth } from "@/lib/auth";
+import { lazyWithPreload, useGlobalRoutePreloader } from "@/lib/route-preloader";
 import type { TeamMember, Organization, UserTeamMember } from "@shared/schema";
-const Home = lazy(() => import("@/pages/home"));
-const Projects = lazy(() => import("@/pages/projects"));
-const ProjectDetail = lazy(() => import("@/pages/project-detail"));
-const ProjectStorage = lazy(() => import("@/pages/ProjectStorage"));
-const ProjectRequests = lazy(() => import("@/pages/project-requests"));
-const MySpace = lazy(() => import("@/pages/MySpace"));
-const Organizations = lazy(() => import("@/pages/organizations"));
-const Team = lazy(() => import("@/pages/team"));
-const Budget = lazy(() => import("@/pages/budget"));
-const Documents = lazy(() => import("@/pages/documents"));
-const AuditLog = lazy(() => import("@/pages/audit-log"));
-const Settings = lazy(() => import("@/pages/settings"));
-const About = lazy(() => import("@/pages/about"));
-const Webhooks = lazy(() => import("@/pages/webhooks"));
-const Admin = lazy(() => import("@/pages/admin"));
-const ListLibrary = lazy(() => import("@/pages/list-library"));
-const WorkList = lazy(() => import("@/pages/work-list"));
-const Checklist = lazy(() => import("@/pages/checklist"));
-const ActivityChecklistLink = lazy(() => import("@/pages/activity-checklist-link"));
-const CreateWirRequest = lazy(() => import("@/pages/create-wir-request"));
-const RequestDetail = lazy(() => import("@/pages/request-detail"));
-const Notifications = lazy(() => import("@/pages/notifications"));
-const ProjectDeliveries = lazy(() => import("@/pages/ProjectDeliveries"));
-const ProjectPurchaseOrders = lazy(() => import("@/pages/ProjectPurchaseOrders"));
-const ProjectCreateRfq = lazy(() => import("@/pages/ProjectCreateRfq"));
-const ProjectCreatePo = lazy(() => import("@/pages/ProjectCreatePo"));
-const ProjectPurchaseOrderDetail = lazy(() => import("@/pages/ProjectPurchaseOrderDetail"));
-const ProjectWarehouse = lazy(() => import("@/pages/ProjectWarehouse"));
-const ProjectRfqDetail = lazy(() => import("@/pages/ProjectRfqDetail"));
-const ProjectMaterialGallery = lazy(() => import("@/pages/ProjectMaterialGallery"));
-const ProjectSnagList = lazy(() => import("@/pages/ProjectSnagList"));
-const ProjectProgressMatrix = lazy(() => import("@/pages/ProjectProgressMatrix"));
-const ProjectSubcontractors = lazy(() => import("@/pages/ProjectSubcontractors"));
-const ProjectWorkflow = lazy(() => import("@/pages/ProjectWorkflow"));
-const SubcontractorCertificateDetail = lazy(() => import("@/pages/SubcontractorCertificateDetail"));
-const Payments = lazy(() => import("@/pages/Payments"));
-const Permits = lazy(() => import("@/pages/Permits"));
-const Services = lazy(() => import("@/pages/Services"));
-const PermitDetail = lazy(() => import("@/pages/PermitDetail"));
-const UnitHandover = lazy(() => import("@/pages/UnitHandover"));
-const UnitHandoverDetail = lazy(() => import("@/pages/UnitHandoverDetail"));
-const Reports = lazy(() => import("@/pages/Reports"));
-const Login = lazy(() => import("@/pages/login"));
-const ForgotPassword = lazy(() => import("@/pages/forgot-password"));
-const ResetPassword = lazy(() => import("@/pages/reset-password"));
-const AcceptInvitation = lazy(() => import("@/pages/accept-invitation"));
-const Invitations = lazy(() => import("@/pages/invitations"));
-const NotFound = lazy(() => import("@/pages/not-found"));
+
+const Home = lazyWithPreload(() => import("@/pages/home"), ["/", "/dashboard"]);
+const Projects = lazyWithPreload(() => import("@/pages/projects"), "/projects");
+const ProjectDetail = lazyWithPreload(() => import("@/pages/project-detail"), "/projects/:projectId");
+const ProjectStorage = lazyWithPreload(() => import("@/pages/ProjectStorage"), "/projects/:projectId/storage");
+const ProjectRequests = lazyWithPreload(() => import("@/pages/project-requests"), "/projects/:projectId/requests");
+const MySpace = lazyWithPreload(() => import("@/pages/MySpace"), ["/my-space", "/tasks"]);
+const Organizations = lazyWithPreload(() => import("@/pages/organizations"), "/organizations");
+const Team = lazyWithPreload(() => import("@/pages/team"), "/team");
+const Budget = lazyWithPreload(() => import("@/pages/budget"), "/budget");
+const Documents = lazyWithPreload(() => import("@/pages/documents"), "/documents");
+const AuditLog = lazyWithPreload(() => import("@/pages/audit-log"), "/audit-log");
+const Settings = lazyWithPreload(() => import("@/pages/settings"), "/settings");
+const About = lazyWithPreload(() => import("@/pages/about"), "/settings/about");
+const Webhooks = lazyWithPreload(() => import("@/pages/webhooks"), "/settings/webhooks");
+const Admin = lazyWithPreload(() => import("@/pages/admin"), "/admin");
+const ListLibrary = lazyWithPreload(() => import("@/pages/list-library"), "/list-library");
+const WorkList = lazyWithPreload(() => import("@/pages/work-list"), "/work-list");
+const Checklist = lazyWithPreload(() => import("@/pages/checklist"), "/checklist");
+const ActivityChecklistLink = lazyWithPreload(() => import("@/pages/activity-checklist-link"), "/activity-checklist-link");
+const CreateWirRequest = lazyWithPreload(() => import("@/pages/create-wir-request"), "/create-wir/:activityId");
+const RequestDetail = lazyWithPreload(() => import("@/pages/request-detail"), "/requests/:requestId");
+const Notifications = lazyWithPreload(() => import("@/pages/notifications"), "/notifications");
+const ProjectDeliveries = lazyWithPreload(() => import("@/pages/ProjectDeliveries"), "/projects/:projectId/deliveries");
+const ProjectPurchaseOrders = lazyWithPreload(() => import("@/pages/ProjectPurchaseOrders"), "/projects/:projectId/purchase-orders");
+const ProjectCreateRfq = lazyWithPreload(() => import("@/pages/ProjectCreateRfq"), "/projects/:projectId/rfqs/new");
+const ProjectCreatePo = lazyWithPreload(() => import("@/pages/ProjectCreatePo"), "/projects/:projectId/purchase-orders/new");
+const ProjectPurchaseOrderDetail = lazyWithPreload(() => import("@/pages/ProjectPurchaseOrderDetail"), "/projects/:projectId/purchase-orders/:poId");
+const ProjectWarehouse = lazyWithPreload(() => import("@/pages/ProjectWarehouse"), "/projects/:projectId/warehouse");
+const ProjectRfqDetail = lazyWithPreload(() => import("@/pages/ProjectRfqDetail"), "/projects/:projectId/rfqs/:rfqId");
+const ProjectMaterialGallery = lazyWithPreload(() => import("@/pages/ProjectMaterialGallery"), "/projects/:projectId/material-gallery");
+const ProjectSnagList = lazyWithPreload(() => import("@/pages/ProjectSnagList"), "/projects/:projectId/snag-list");
+const ProjectProgressMatrix = lazyWithPreload(() => import("@/pages/ProjectProgressMatrix"), "/projects/:projectId/progress-matrix");
+const ProjectSubcontractors = lazyWithPreload(() => import("@/pages/ProjectSubcontractors"), "/projects/:projectId/subcontractors");
+const ProjectWorkflow = lazyWithPreload(() => import("@/pages/ProjectWorkflow"), "/projects/:projectId/workflow");
+const SubcontractorCertificateDetail = lazyWithPreload(() => import("@/pages/SubcontractorCertificateDetail"), "/payments/certificates/:id");
+const Payments = lazyWithPreload(() => import("@/pages/Payments"), "/payments");
+const Permits = lazyWithPreload(() => import("@/pages/Permits"), "/permits");
+const Services = lazyWithPreload(() => import("@/pages/Services"), "/services");
+const PermitDetail = lazyWithPreload(() => import("@/pages/PermitDetail"), "/permits/:id");
+const UnitHandover = lazyWithPreload(() => import("@/pages/UnitHandover"), "/handover");
+const UnitHandoverDetail = lazyWithPreload(() => import("@/pages/UnitHandoverDetail"), "/handover/:id");
+const Reports = lazyWithPreload(() => import("@/pages/Reports"), "/reports");
+const Login = lazyWithPreload(() => import("@/pages/login"), "/login");
+const ForgotPassword = lazyWithPreload(() => import("@/pages/forgot-password"), "/forgot-password");
+const ResetPassword = lazyWithPreload(() => import("@/pages/reset-password"), "/reset-password");
+const AcceptInvitation = lazyWithPreload(() => import("@/pages/accept-invitation"), "/accept-invitation");
+const Invitations = lazyWithPreload(() => import("@/pages/invitations"), "/invitations");
+const NotFound = lazyWithPreload(() => import("@/pages/not-found"));
 
 function PageFallback() {
+  const [showSpinner, setShowSpinner] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setShowSpinner(true), 180);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   return (
-    <div className="flex items-center justify-center min-h-[40vh] p-8">
-      <div className="h-7 w-7 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+    <div className="relative min-h-[40vh] w-full">
+      <div className="fixed top-0 inset-x-0 z-50 h-0.5 bg-primary/20 overflow-hidden pointer-events-none">
+        <div className="h-full w-1/3 bg-primary animate-pulse" />
+      </div>
+      {showSpinner && (
+        <div className="flex items-center justify-center min-h-[40vh] p-8">
+          <div className="h-7 w-7 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+        </div>
+      )}
     </div>
   );
 }
@@ -75,9 +91,12 @@ const persister = createSyncStoragePersister({
   storage: window.localStorage,
 });
 
-// Background data preloader - loads team members and organizations data immediately after login
+// Background data & route preloader - warms up core data and route chunks during idle time after login
 function BackgroundDataPreloader() {
   const { user } = useAuth();
+  const [location] = useLocation();
+
+  useGlobalRoutePreloader(!!user, location);
   
   // Check if user is an admin who needs team member links
   const isAdmin = user?.role === "super_admin" || user?.role === "org_admin" || user?.role === "developer_admin";

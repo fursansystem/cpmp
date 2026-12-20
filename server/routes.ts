@@ -61,7 +61,7 @@ import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { db, executeReadOnlySql } from "./db";
 import { inArray, eq, ne, and, sql, or, isNotNull, isNull, desc, notInArray, gte, lte } from "drizzle-orm";
-import { requests, requestRevisions, requestWorkLocations, requestPurposes, workListActivities, workListChapters, workListDivisions, workLevels, requestWorkLevels, projectFolders, requestDeliveries, deliveries, deliveryItems, suppliers, requestSuppliers, supplierAttachments, materials, materialAttachments, quotations, documents, requestDocuments, requestAttachments, requestTypes, users, snagLists, paymentBillRequests, paymentOrders } from "@shared/schema";
+import { requests, requestRevisions, requestWorkLocations, requestPurposes, workListActivities, workListChapters, workListDivisions, workLevels, requestWorkLevels, projectFolders, requestDeliveries, deliveries, deliveryItems, suppliers, requestSuppliers, supplierAttachments, materials, materialAttachments, quotations, documents, requestDocuments, requestAttachments, requestTypes, users, snagLists, paymentBillRequests, paymentOrders, organizations, teamMembers, userTeamMembers } from "@shared/schema";
 import {
   ensureDocumentsMetadataColumn,
   ensureFolderPath,
@@ -112,44 +112,55 @@ const s3 = new S3Client({
   forcePathStyle: true,
 });
 
-// Helper to get current user with organization info
-async function getCurrentUserWithOrg(req: Request): Promise<{ user: PermissionUser; orgId: string | null; teamMemberIds: string[] } | null> {
+// Helper to get current user with organization info (memoized per HTTP request and fetched in a single JOIN)
+type CurrentUserWithOrg = {
+  user: PermissionUser;
+  orgId: string | null;
+  teamMemberIds: string[];
+  teamMemberPositions?: (string | null)[];
+};
+
+async function getCurrentUserWithOrg(req: Request): Promise<CurrentUserWithOrg | null> {
   if (!req.isAuthenticated() || !req.user) return null;
 
-  const user = req.user as User;
-  let orgId: string | null = null;
-  const teamMemberIds: string[] = [];
+  const cached = (req as Request & { _currentUserWithOrgPromise?: Promise<CurrentUserWithOrg | null> })._currentUserWithOrgPromise;
+  if (cached) return cached;
 
-  // Get all linked team members from junction table
-  const userTeamMembers = await storage.getUserTeamMembers(user.id);
-  for (const utm of userTeamMembers) {
-    teamMemberIds.push(utm.teamMemberId);
-  }
+  const promise = (async (): Promise<CurrentUserWithOrg | null> => {
+    const user = req.user as User;
+    const rows = await db
+      .select({
+        teamMemberId: userTeamMembers.teamMemberId,
+        position: teamMembers.position,
+        organizationId: teamMembers.organizationId,
+        sectorType: organizations.sectorType,
+      })
+      .from(userTeamMembers)
+      .leftJoin(teamMembers, eq(teamMembers.id, userTeamMembers.teamMemberId))
+      .leftJoin(organizations, eq(organizations.id, teamMembers.organizationId))
+      .where(eq(userTeamMembers.userId, user.id));
 
-  // Get organization from first team member (primary org for permissions)
-  let orgSectorType: string | null = null;
-  if (teamMemberIds.length > 0) {
-    const teamMember = await storage.getTeamMember(teamMemberIds[0]);
-    if (teamMember) {
-      orgId = teamMember.organizationId || null;
-    }
-  }
-  if (orgId) {
-    const organization = await storage.getOrganization(orgId);
-    orgSectorType = organization?.sectorType || null;
-  }
+    const teamMemberIds = rows.map((r) => r.teamMemberId);
+    const teamMemberPositions = rows.map((r) => r.position ?? null);
+    const orgId = rows.length > 0 ? rows[0].organizationId || null : null;
+    const orgSectorType = rows.length > 0 && orgId ? rows[0].sectorType || null : null;
 
-  return {
-    user: {
-      id: user.id,
-      role: user.role as UserRole,
-      teamMemberId: teamMemberIds.length > 0 ? teamMemberIds[0] : null,
-      organizationId: orgId,
-      organizationSectorType: orgSectorType,
-    },
-    orgId,
-    teamMemberIds,
-  };
+    return {
+      user: {
+        id: user.id,
+        role: user.role as UserRole,
+        teamMemberId: teamMemberIds.length > 0 ? teamMemberIds[0] : null,
+        organizationId: orgId,
+        organizationSectorType: orgSectorType,
+      },
+      orgId,
+      teamMemberIds,
+      teamMemberPositions,
+    };
+  })();
+
+  (req as Request & { _currentUserWithOrgPromise?: Promise<CurrentUserWithOrg | null> })._currentUserWithOrgPromise = promise;
+  return promise;
 }
 
 // Helper to get a user's organization from their team member links
@@ -925,19 +936,33 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Helper function to enrich projects with organization names
-  async function enrichProjectsWithOrgNames(projectsList: Project[], req?: Request) {
+  async function enrichProjectsWithOrgNames(
+    projectsList: Project[],
+    req?: Request,
+    preloadedUser?: { user: PermissionUser } | null,
+  ) {
     const projectIds = projectsList.map(p => p.id);
     if (projectIds.length === 0) return [];
 
-    const user = req?.user as User | undefined;
-    const organizationId = user ? await getUserOrganizationId(user.id) : null;
-    const organization = organizationId ? await storage.getOrganization(organizationId) : null;
-    const isContractor = organization?.sectorType === "Contractor";
+    // Only the organizations these projects point at are needed for their names, not every
+    // organization in the system. The independent queries below run together rather than one
+    // after another, so opening a project costs roughly one round trip per stage.
+    const neededOrgIds = Array.from(new Set(
+      projectsList.flatMap(p => [p.organizationId, p.contractorId, p.consultantId]).filter((id): id is string => !!id)
+    ));
 
-    const allOrganizations = await storage.getAllOrganizations();
-    const orgMap = new Map(allOrganizations.map(org => [org.id, org.name]));
+    const isContractorPromise = preloadedUser !== undefined
+      ? Promise.resolve(preloadedUser?.user.organizationSectorType === "Contractor")
+      : (async () => {
+          const cu = req ? await getCurrentUserWithOrg(req) : null;
+          return cu?.user.organizationSectorType === "Contractor";
+        })();
 
-    const requestCounts = await db
+    const orgRowsPromise = neededOrgIds.length
+      ? db.select({ id: organizations.id, name: organizations.name }).from(organizations).where(inArray(organizations.id, neededOrgIds))
+      : Promise.resolve([] as { id: string; name: string }[]);
+
+    const requestCountsPromise = db
       .select({
         projectId: requests.projectId,
         count: sql<number>`cast(count(${requests.id}) as integer)`
@@ -946,7 +971,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       .where(inArray(requests.projectId, projectIds))
       .groupBy(requests.projectId);
 
-    const deliveryCounts = await db
+    const deliveryCountsPromise = db
       .select({
         projectId: deliveries.projectId,
         count: sql<number>`cast(count(${deliveries.id}) as integer)`
@@ -955,7 +980,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       .where(and(inArray(deliveries.projectId, projectIds), ne(deliveries.status, "cancelled")))
       .groupBy(deliveries.projectId);
 
-    const supplierCounts = await db
+    const supplierCountsPromise = db
       .select({
         projectId: suppliers.projectId,
         count: sql<number>`cast(count(${suppliers.id}) as integer)`
@@ -964,7 +989,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       .where(inArray(suppliers.projectId, projectIds))
       .groupBy(suppliers.projectId);
 
-    const materialCounts = await db
+    const materialCountsPromise = db
       .select({
         projectId: materials.projectId,
         count: sql<number>`cast(count(${materials.id}) as integer)`
@@ -973,7 +998,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       .where(inArray(materials.projectId, projectIds))
       .groupBy(materials.projectId);
 
-    const snagCounts = await db
+    // A contractor does not see draft snag lists, so this count waits on who the caller is
+    const snagCountsPromise = isContractorPromise.then(isContractor => db
       .select({
         projectId: snagLists.projectId,
         count: sql<number>`cast(count(${snagLists.id}) as integer)`
@@ -984,11 +1010,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
           ? and(inArray(snagLists.projectId, projectIds), notInArray(snagLists.status, ["draft"]))
           : inArray(snagLists.projectId, projectIds)
       )
-      .groupBy(snagLists.projectId);
+      .groupBy(snagLists.projectId));
 
     const docMap = new Map<string, number>();
 
-    try {
+    const docCountsPromise = (async () => { try {
       const sqlChunks = projectIds.map(id => sql`${id}`);
       const joinedIds = sql.join(sqlChunks, sql`, `);
 
@@ -1027,14 +1053,25 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (err) {
       console.error("Error bulk calculating document counts:", err);
       projectIds.forEach(id => docMap.set(id, 0));
-    }
+    } })();
+
+    const [orgRows, requestCounts, deliveryCounts, supplierCounts, materialCounts, snagCounts, certMap] = await Promise.all([
+      orgRowsPromise,
+      requestCountsPromise,
+      deliveryCountsPromise,
+      supplierCountsPromise,
+      materialCountsPromise,
+      snagCountsPromise,
+      countCertificatesByProject(projectIds),
+      docCountsPromise,
+    ]);
+    const orgMap = new Map(orgRows.map(org => [org.id, org.name]));
 
     const countMap = new Map(requestCounts.map(rc => [rc.projectId, rc.count]));
     const delMap = new Map(deliveryCounts.map(dc => [dc.projectId, dc.count]));
     const supMap = new Map(supplierCounts.map(sc => [sc.projectId, sc.count]));
     const matMap = new Map(materialCounts.map(mc => [mc.projectId, mc.count]));
     const snagMap = new Map(snagCounts.map(sc => [sc.projectId, sc.count]));
-    const certMap = await countCertificatesByProject(projectIds);
 
     return projectsList.map(project => ({
       ...project,
@@ -1083,7 +1120,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
 
-      const enrichedProjects = await enrichProjectsWithOrgNames(projectsToEnrich, req);
+      const enrichedProjects = await enrichProjectsWithOrgNames(projectsToEnrich, req, currentUser);
       res.json(enrichedProjects);
     } catch (error) {
       handleError(res, error);
@@ -1092,12 +1129,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.get("/api/projects/:id", async (req, res) => {
     try {
-      const project = await storage.getProject(req.params.id);
+      const [project, currentUser] = await Promise.all([
+        storage.getProject(req.params.id),
+        getCurrentUserWithOrg(req),
+      ]);
       if (!project) {
         return res.status(404).json({ error: "Project not found" });
       }
-
-      const currentUser = await getCurrentUserWithOrg(req);
       if (!currentUser) {
         return res.status(401).json({ error: "Authentication required" });
       }
@@ -1111,7 +1149,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(403).json({ error: "Access denied" });
       }
 
-      const enriched = await enrichProjectsWithOrgNames([project], req);
+      const enriched = await enrichProjectsWithOrgNames([project], req, currentUser);
       res.json(enriched[0]);
     } catch (error) {
       handleError(res, error);

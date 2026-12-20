@@ -1,10 +1,15 @@
-import { useState, useMemo } from "react";
+import { Suspense, lazy, useState, useMemo } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { ProjectsTable } from "@/components/projects-table";
 import { ProjectCard } from "@/components/project-card";
 import { ProjectFormDialog } from "@/components/project-form-dialog";
 import { ProjectDetailModal } from "@/components/project-detail-modal";
-import { ProjectPropertiesDialog } from "@/components/project-properties-dialog";
+
+const ProjectPropertiesDialog = lazy(() =>
+  import("@/components/project-properties-dialog").then((m) => ({
+    default: m.ProjectPropertiesDialog,
+  })),
+);
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Plus, Search, LayoutGrid, List } from "lucide-react";
@@ -381,11 +386,15 @@ export default function Projects() {
         onOpenChange={setDetailsOpen}
       />
 
-      <ProjectPropertiesDialog
-        project={propertiesProject}
-        open={propertiesOpen}
-        onOpenChange={setPropertiesOpen}
-      />
+      {propertiesOpen && (
+        <Suspense fallback={null}>
+          <ProjectPropertiesDialog
+            project={propertiesProject}
+            open={propertiesOpen}
+            onOpenChange={setPropertiesOpen}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -23,8 +23,19 @@ export function ProjectPartiesCard({ project }: { project: Project }) {
   const { t } = useTranslation("projects");
   const { user } = useAuth();
 
+  const enrichedProject = project as Project & {
+    developerName?: string | null;
+    contractorName?: string | null;
+    consultantName?: string | null;
+  };
+  const hasEnrichedNames =
+    (!project.organizationId || enrichedProject.developerName !== undefined) &&
+    (!project.contractorId || enrichedProject.contractorName !== undefined) &&
+    (!project.consultantId || enrichedProject.consultantName !== undefined);
+
   const { data: organizations = [] } = useQuery<Organization[]>({
     queryKey: ["/api/organizations"],
+    enabled: !hasEnrichedNames,
   });
 
   const { data: invitations = [] } = useQuery<PendingInvitation[]>({
@@ -57,29 +68,32 @@ export function ProjectPartiesCard({ project }: { project: Project }) {
       user.organizationId,
     );
 
-  const nameOf = (id?: string | null) =>
-    id ? organizations.find((org) => org.id === id)?.name ?? "—" : null;
+  const nameOf = (id?: string | null, preloadedName?: string | null) => {
+    if (!id) return null;
+    if (preloadedName) return preloadedName;
+    return organizations.find((org) => org.id === id)?.name ?? "—";
+  };
 
   const rows = [
     {
       key: "developer",
       label: t("parties.developer"),
       icon: Lightbulb,
-      assigned: nameOf(project.organizationId),
+      assigned: nameOf(project.organizationId, enrichedProject.developerName),
       invitation: undefined as PendingInvitation | undefined,
     },
     {
       key: "contractor",
       label: t("parties.contractor"),
       icon: Hammer,
-      assigned: nameOf(project.contractorId),
+      assigned: nameOf(project.contractorId, enrichedProject.contractorName),
       invitation: invitations.find((i) => i.role === "contractor"),
     },
     {
       key: "consultant",
       label: t("parties.consultant"),
       icon: Briefcase,
-      assigned: nameOf(project.consultantId),
+      assigned: nameOf(project.consultantId, enrichedProject.consultantName),
       invitation: invitations.find((i) => i.role === "consultant"),
     },
   ];

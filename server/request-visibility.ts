@@ -4,20 +4,40 @@
 // The clauses assume the query selects from `requests` left-joined to `requestRevisions` on the
 // request's current revision.
 import { eq, inArray, or, sql, type SQL } from "drizzle-orm";
-import { requests, requestRevisions, requestPurposes, type RequestType } from "@shared/schema";
+import {
+  requests,
+  requestRevisions,
+  requestPurposes,
+  teamMembers,
+  userTeamMembers,
+  type Position,
+  type RequestType,
+  type TeamMember,
+} from "@shared/schema";
 import type { PermissionUser } from "@shared/permissions";
+import { db } from "./db";
 import { storage } from "./storage";
 
-export async function requestVisibilityClauses(user: PermissionUser, allTypes: RequestType[]): Promise<SQL[]> {
+export async function requestVisibilityClauses(
+  user: PermissionUser,
+  allTypes: RequestType[],
+  preloaded?: { userTeamMembersList?: TeamMember[]; allPositions?: Position[] },
+): Promise<SQL[]> {
   const clauses: SQL[] = [];
 
-  // The viewer's linked team members and the purposes of their positions
-  const allUserTeamMembers = await storage.getAllUserTeamMembers();
-  const userTeamMemberIds = allUserTeamMembers.filter((utm) => utm.userId === user.id).map((utm) => utm.teamMemberId);
-  const teamMembers = await storage.getAllTeamMembers();
-  const userTeamMembersList = teamMembers.filter((tm) => userTeamMemberIds.includes(tm.id));
-
-  const allPositions = await storage.getAllPositions();
+  // Fetch only this viewer's linked team members (single indexed JOIN) and job positions in parallel,
+  // or reuse preloaded arrays when called from batch services like My Space.
+  const [userTeamMembersList, allPositions] = await Promise.all([
+    preloaded?.userTeamMembersList
+      ? Promise.resolve(preloaded.userTeamMembersList)
+      : db
+          .select({ member: teamMembers })
+          .from(userTeamMembers)
+          .innerJoin(teamMembers, eq(userTeamMembers.teamMemberId, teamMembers.id))
+          .where(eq(userTeamMembers.userId, user.id))
+          .then((rows) => rows.map((r) => r.member)),
+    preloaded?.allPositions ? Promise.resolve(preloaded.allPositions) : storage.getAllPositions(),
+  ]);
   const userPurposeIds = new Set<string>();
   let userHasNoPurpose = false;
   for (const tm of userTeamMembersList) {

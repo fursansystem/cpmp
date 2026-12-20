@@ -1,7 +1,6 @@
 import { DeductionButton } from "@/components/payments/payment-actions";
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { useParams, useLocation } from "wouter";
-import imageCompression from "browser-image-compression";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -1574,6 +1573,7 @@ export default function RequestDetail() {
           // Only compress if the file is an image and larger than 500KB
           if (file.type.startsWith("image/") && file.size > 500 * 1024) {
             try {
+              const { default: imageCompression } = await import("browser-image-compression");
               fileToUpload = await imageCompression(file, {
                 maxSizeMB: 0.5,
                 maxWidthOrHeight: 1920,
@@ -1763,6 +1763,7 @@ export default function RequestDetail() {
       // Compress if it is an image and > 500 KB
       if (data.file.type.startsWith("image/") && data.file.size > 500 * 1024) {
         try {
+          const { default: imageCompression } = await import("browser-image-compression");
           fileToUpload = await imageCompression(data.file, {
             maxSizeMB: 0.5,
             maxWidthOrHeight: 1920,

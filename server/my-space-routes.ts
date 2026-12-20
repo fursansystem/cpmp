@@ -54,6 +54,7 @@ import {
 import {
   buildMySpaceStage1Payload,
   getMySpaceBadgeCount,
+  invalidateMySpaceCache,
   type MySpaceCurrentUser,
 } from "./my-space-service";
 import { getAuditContext, recordAuditEvent } from "./audit-service";
@@ -242,13 +243,22 @@ async function upsertOverlay(
 }
 
 export function registerMySpaceRoutes(app: Express, deps: Deps) {
+  // Automatically clear short-lived Stage-1 cache whenever any My Space mutation completes
+  app.use("/api/my-space", (req, res, next) => {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.on("finish", () => invalidateMySpaceCache());
+    }
+    next();
+  });
+
   // 1. Unified Stage-1 Payload (My Day + Workspace + Approvals + Buckets + Colleagues)
   app.get("/api/my-space/stage1", async (req: Request, res: Response) => {
     try {
       const cu = await deps.getCurrentUserWithOrg(req);
       if (!cu) return res.status(401).json({ error: "Authentication required" });
       const projectId = typeof req.query.projectId === "string" ? req.query.projectId : undefined;
-      const payload = await buildMySpaceStage1Payload(cu, { projectId });
+      const forceRefresh = req.query.refresh === "1";
+      const payload = await buildMySpaceStage1Payload(cu, { projectId, forceRefresh });
       res.json(payload);
     } catch (error) {
       deps.handleError(res, error);

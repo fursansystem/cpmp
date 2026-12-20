@@ -8,7 +8,7 @@
 // (the licences themselves live in الرخص والمعاملات, see permits-routes.ts).
 import type { Express, Request, Response } from "express";
 import { z } from "zod";
-import { and, asc, desc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { db } from "./db";
 import { storage } from "./storage";
 import {
@@ -33,6 +33,7 @@ import {
   paymentFines,
   paymentAttachments,
   paymentActivity,
+  teamMembers,
   users,
   type Project,
 } from "@shared/schema";
@@ -101,7 +102,12 @@ import type { DocumentTypeKey, DocumentUsageRef } from "@shared/document-metadat
 import { OPEN_PERMIT, permitAttention, type PermitFeeRow } from "@shared/permits";
 import { translate } from "@shared/i18n";
 
-type CurrentUser = { user: PermissionUser; orgId: string | null; teamMemberIds: string[] };
+type CurrentUser = {
+  user: PermissionUser;
+  orgId: string | null;
+  teamMemberIds: string[];
+  teamMemberPositions?: (string | null)[];
+};
 
 interface Deps {
   getCurrentUserWithOrg: (req: Request) => Promise<CurrentUser | null>;
@@ -554,10 +560,12 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     const isSystemAdmin = ["super_admin", "developer_admin"].includes(cu.user.role);
     let isAccountant = false;
     let isProjectManager = false;
-    if (!isSystemAdmin) {
-      for (const id of cu.teamMemberIds) {
-        const member = await storage.getTeamMember(id);
-        const title = member?.position?.trim().toLowerCase();
+    if (!isSystemAdmin && cu.teamMemberIds.length > 0) {
+      const positions = cu.teamMemberPositions
+        ? cu.teamMemberPositions
+        : (await db.select({ position: teamMembers.position }).from(teamMembers).where(inArray(teamMembers.id, cu.teamMemberIds))).map((m) => m.position);
+      for (const rawPosition of positions) {
+        const title = rawPosition?.trim().toLowerCase();
         if (!title) continue;
         if (ACCOUNTANT_TITLES.has(title)) isAccountant = true;
         if (PROJECT_MANAGER_TITLES.has(title)) isProjectManager = true;
@@ -1284,17 +1292,29 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
       .select({ id: suppliers.id, projectId: suppliers.projectId, name: suppliers.supplierName, taxNumber: suppliers.taxNumber })
       .from(suppliers)
       .where(inArray(suppliers.projectId, ids));
-    const [bills, allOrders, allSubCerts, permitRows, fines, userRows, chargebackRows, subcontractorRows, contractRows] = await Promise.all([
+    const [bills, allOrders, allSubCerts, permitRows, fines, chargebackRows, subcontractorRows, contractRows] = await Promise.all([
       db.select().from(paymentBillRequests).where(inArray(paymentBillRequests.projectId, ids)).orderBy(desc(paymentBillRequests.createdAt)),
       db.select().from(paymentOrders).where(inArray(paymentOrders.projectId, ids)).orderBy(desc(paymentOrders.createdAt)),
       db.select().from(paymentSubcontractorCertificates).where(inArray(paymentSubcontractorCertificates.projectId, ids)).orderBy(desc(paymentSubcontractorCertificates.createdAt)),
       db.select().from(permitTransactions).where(inArray(permitTransactions.projectId, ids)).orderBy(desc(permitTransactions.createdAt)),
       db.select().from(paymentFines).where(inArray(paymentFines.projectId, ids)).orderBy(desc(paymentFines.createdAt)),
-      db.select({ id: users.id, name: users.username }).from(users),
       db.select().from(paymentChargebacks).where(inArray(paymentChargebacks.projectId, ids)).orderBy(desc(paymentChargebacks.createdAt)),
       db.select().from(projectSubcontractors).where(inArray(projectSubcontractors.projectId, ids)).orderBy(projectSubcontractors.name),
       db.select().from(subcontractorContracts).where(inArray(subcontractorContracts.projectId, ids)).orderBy(desc(subcontractorContracts.createdAt)).catch(() => []),
     ]);
+    const neededUserIds = Array.from(
+      new Set(
+        [
+          ...bills.map((b) => b.requestedBy),
+          ...allOrders.flatMap((o) => [o.createdBy, o.approvedBy]),
+          ...allSubCerts.flatMap((c) => [c.createdBy, c.approvedBy]),
+          ...chargebackRows.flatMap((c) => [c.createdBy, c.approvedBy]),
+        ].filter((id): id is string => Boolean(id)),
+      ),
+    );
+    const userRows = neededUserIds.length
+      ? await db.select({ id: users.id, name: users.username }).from(users).where(inArray(users.id, neededUserIds))
+      : [];
     // A project manager decides on what has been sent to them. Drafts are still being prepared, so they stay with their
     // authors (and accounting / delegated order drafters); a certificate the manager prepared themselves remains visible to them.
     const approverOnly = ctx.perms.canApprove && !ctx.perms.isAccounting && !["super_admin", "org_admin", "developer_admin"].includes(ctx.cu.user.role);
@@ -4181,6 +4201,120 @@ export function registerPaymentsRoutes(app: Express, deps: Deps) {
     broadcast(file.projectId, ctx);
     res.status(204).send();
   }));
+
+  // ---- Lightweight summary for Project Detail page cards (Payments + Subcontractors) ----
+  app.get(`${base}/project-card-summary`, async (req, res) => {
+    try {
+      const projectId = typeof req.query.projectId === "string" ? req.query.projectId.trim() : "";
+      if (!projectId) return res.status(400).json({ error: "projectId is required" });
+
+      const [cu, project] = await Promise.all([
+        deps.getCurrentUserWithOrg(req),
+        storage.getProject(projectId),
+      ]);
+      if (!cu) return res.status(401).json({ error: "Authentication required" });
+      if (!project || !ProjectPermissions.canView(cu.user, projectRef(project), cu.orgId)) {
+        return res.status(404).json({ error: "Project not found" });
+      }
+
+      const [openBillsRow, linkedBills, actionableOrders, submittedSubCerts, waiverFines] = await Promise.all([
+        db
+          .select({ count: sql<number>`cast(count(${paymentBillRequests.id}) as integer)` })
+          .from(paymentBillRequests)
+          .where(and(eq(paymentBillRequests.projectId, projectId), inArray(paymentBillRequests.status, [...OPEN_BILL_REQUEST]))),
+        db
+          .select({ paymentOrderId: paymentBillRequests.paymentOrderId, status: paymentBillRequests.status })
+          .from(paymentBillRequests)
+          .where(and(eq(paymentBillRequests.projectId, projectId), isNotNull(paymentBillRequests.paymentOrderId), ne(paymentBillRequests.status, "cancelled"))),
+        db
+          .select({
+            id: paymentOrders.id,
+            status: paymentOrders.status,
+            submittedAt: paymentOrders.submittedAt,
+            createdAt: paymentOrders.createdAt,
+            updatedAt: paymentOrders.updatedAt,
+          })
+          .from(paymentOrders)
+          .where(
+            and(
+              eq(paymentOrders.projectId, projectId),
+              or(
+                inArray(paymentOrders.status, ["pending_approval", "requested", "request_approved"]),
+                and(
+                  eq(paymentOrders.status, "paid"),
+                  isNull(paymentOrders.billRequestId),
+                  isNull(paymentOrders.fineId),
+                  isNull(paymentOrders.permitTransactionId),
+                ),
+              ),
+            ),
+          ),
+        db
+          .select({ submittedAt: paymentSubcontractorCertificates.submittedAt })
+          .from(paymentSubcontractorCertificates)
+          .where(and(eq(paymentSubcontractorCertificates.projectId, projectId), eq(paymentSubcontractorCertificates.status, "submitted"))),
+        db
+          .select({ updatedAt: paymentFines.updatedAt })
+          .from(paymentFines)
+          .where(and(eq(paymentFines.projectId, projectId), eq(paymentFines.status, "waiver_requested"))),
+      ]);
+
+      const nowMs = Date.now();
+      const dayMs = 86_400_000;
+      const ageOf = (d: Date | string | null | undefined) =>
+        d ? Math.max(0, Math.floor((nowMs - new Date(d).getTime()) / dayMs)) : 0;
+      const late = DECISION_OVERDUE_DAYS;
+
+      const openBillRequests = openBillsRow[0]?.count ?? 0;
+      let ordersPendingApproval = 0;
+      let delayedOrdersAndRequests = 0;
+      const liveRequestForOrder = new Map(
+        linkedBills.map((b) => [b.paymentOrderId as string, b.status]),
+      );
+      let notRequestedCount = 0;
+      let requestedPendingCount = 0;
+
+      for (const o of actionableOrders) {
+        if (o.status === "pending_approval") {
+          ordersPendingApproval += 1;
+          if (ageOf(o.submittedAt) > late) delayedOrdersAndRequests += 1;
+        } else if (o.status === "requested" || o.status === "request_approved") {
+          if (ageOf(o.status === "requested" ? o.createdAt : o.updatedAt) > late) {
+            delayedOrdersAndRequests += 1;
+          }
+        } else if (o.status === "paid") {
+          const reqStatus = liveRequestForOrder.get(o.id);
+          if (reqStatus !== "received") {
+            if (!reqStatus) notRequestedCount += 1;
+            else requestedPendingCount += 1;
+          }
+        }
+      }
+
+      const subCertsPendingCount = submittedSubCerts.length;
+      const delayedCerts = submittedSubCerts.filter((c) => ageOf(c.submittedAt) > late).length;
+      const delayedWaivers = waiverFines.filter((f) => ageOf(f.updatedAt) > late).length;
+      const delayedDecisionsTotal = delayedOrdersAndRequests + delayedCerts + delayedWaivers;
+
+      res.json({
+        totals: {
+          openBillRequests,
+          ordersPendingApproval,
+          subCertsPendingCount,
+        },
+        monitoring: {
+          delayedDecisions: { total: delayedDecisionsTotal },
+          paymentsWithoutOriginals: {
+            notRequested: { count: notRequestedCount },
+            requestedPending: { count: requestedPendingCount },
+          },
+        },
+      });
+    } catch (error) {
+      console.error("[Payments] project-card-summary error:", error);
+      deps.handleError(res, error);
+    }
+  });
 
   // ---- Reports for managers ----
   app.get(`${base}/reports`, route(async (req, res, ctx) => {

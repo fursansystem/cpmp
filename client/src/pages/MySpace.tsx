@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -24,10 +24,19 @@ import {
 import { cn } from "@/lib/utils";
 import { TASK_PRIORITIES, type MySpaceStage1Payload, type UnifiedWorkItem } from "@shared/my-space";
 import { MyDayTab } from "@/components/my-space/my-day-tab";
-import { WorkspaceTab } from "@/components/my-space/workspace-tab";
-import { ApprovalsTab } from "@/components/my-space/approvals-tab";
-import { WorkItemDrawer } from "@/components/my-space/work-item-drawer";
-import { MySpaceTaskDialog } from "@/components/my-space/my-space-helpers";
+
+const WorkspaceTab = lazy(() =>
+  import("@/components/my-space/workspace-tab").then((m) => ({ default: m.WorkspaceTab })),
+);
+const ApprovalsTab = lazy(() =>
+  import("@/components/my-space/approvals-tab").then((m) => ({ default: m.ApprovalsTab })),
+);
+const WorkItemDrawer = lazy(() =>
+  import("@/components/my-space/work-item-drawer").then((m) => ({ default: m.WorkItemDrawer })),
+);
+const MySpaceTaskDialog = lazy(() =>
+  import("@/components/my-space/my-space-helpers").then((m) => ({ default: m.MySpaceTaskDialog })),
+);
 
 type MainTab = "my-day" | "workspace" | "approvals";
 
@@ -54,14 +63,22 @@ export default function MySpace() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [selectedApprovalUid, setSelectedApprovalUid] = useState<string | null>(null);
 
+  const forceRefreshRef = useRef(false);
+
   const stage1Query = useQuery<MySpaceStage1Payload>({
     queryKey: ["/api/my-space/stage1", projectFilter],
+    staleTime: 10_000,
     meta: { persist: false },
     queryFn: async () => {
-      const qs =
-        projectFilter && projectFilter !== "all"
-          ? `?projectId=${encodeURIComponent(projectFilter)}`
-          : "";
+      const params = new URLSearchParams();
+      if (projectFilter && projectFilter !== "all") {
+        params.set("projectId", projectFilter);
+      }
+      if (forceRefreshRef.current) {
+        params.set("refresh", "1");
+        forceRefreshRef.current = false;
+      }
+      const qs = params.toString() ? `?${params.toString()}` : "";
       const res = await fetch(`/api/my-space/stage1${qs}`);
       if (!res.ok) throw new Error("Failed to load My Space");
       return res.json();
@@ -183,7 +200,10 @@ export default function MySpace() {
             size="sm"
             variant="outline"
             className="h-9"
-            onClick={() => stage1Query.refetch()}
+            onClick={() => {
+              forceRefreshRef.current = true;
+              void stage1Query.refetch();
+            }}
             disabled={stage1Query.isFetching}
           >
             <RotateCw className={cn("w-3.5 h-3.5", stage1Query.isFetching && "animate-spin")} />
@@ -309,42 +329,54 @@ export default function MySpace() {
           )}
 
           {activeTab === "workspace" && (
-            <WorkspaceTab
-              items={filteredItems}
-              buckets={payload.buckets}
-              viewerId={payload.viewer.userId}
-              canSeeCommercial={payload.viewer.canSeeCommercial}
-              onInspectItem={handleInspectItem}
-            />
+            <Suspense fallback={<Card className="p-6"><Skeleton className="h-24 w-full" /></Card>}>
+              <WorkspaceTab
+                items={filteredItems}
+                buckets={payload.buckets}
+                viewerId={payload.viewer.userId}
+                canSeeCommercial={payload.viewer.canSeeCommercial}
+                onInspectItem={handleInspectItem}
+              />
+            </Suspense>
           )}
 
           {activeTab === "approvals" && (
-            <ApprovalsTab
-              payload={payload}
-              filteredByUid={filteredByUid}
-              selectedApprovalUid={selectedApprovalUid}
-              onSelectApprovalUid={setSelectedApprovalUid}
-              onInspectItem={handleInspectItem}
-            />
+            <Suspense fallback={<Card className="p-6"><Skeleton className="h-24 w-full" /></Card>}>
+              <ApprovalsTab
+                payload={payload}
+                filteredByUid={filteredByUid}
+                selectedApprovalUid={selectedApprovalUid}
+                onSelectApprovalUid={setSelectedApprovalUid}
+                onInspectItem={handleInspectItem}
+              />
+            </Suspense>
           )}
 
-          <MySpaceTaskDialog
-            open={taskDialogOpen}
-            onOpenChange={setTaskDialogOpen}
-            projects={payload.projects}
-            colleagues={payload.colleagues}
-            buckets={payload.buckets}
-            defaultProjectId={projectFilter}
-            defaultPinToday={activeTab === "my-day"}
-          />
+          {taskDialogOpen && (
+            <Suspense fallback={null}>
+              <MySpaceTaskDialog
+                open={taskDialogOpen}
+                onOpenChange={setTaskDialogOpen}
+                projects={payload.projects}
+                colleagues={payload.colleagues}
+                buckets={payload.buckets}
+                defaultProjectId={projectFilter}
+                defaultPinToday={activeTab === "my-day"}
+              />
+            </Suspense>
+          )}
 
-          <WorkItemDrawer
-            item={liveDrawerItem}
-            open={drawerOpen}
-            onOpenChange={setDrawerOpen}
-            buckets={payload.buckets}
-            onGoToApproval={handleJumpToApproval}
-          />
+          {drawerOpen && (
+            <Suspense fallback={null}>
+              <WorkItemDrawer
+                item={liveDrawerItem}
+                open={drawerOpen}
+                onOpenChange={setDrawerOpen}
+                buckets={payload.buckets}
+                onGoToApproval={handleJumpToApproval}
+              />
+            </Suspense>
+          )}
         </>
       )}
     </div>

@@ -43,7 +43,6 @@ import { useToast } from "@/hooks/use-toast";
 import { format } from "@/lib/date-format";
 import { useAuth } from "@/lib/auth";
 import { cn } from "@/lib/utils";
-import imageCompression from 'browser-image-compression';
 import SnagItemReportDialog from "@/components/snag-item-report-dialog";
 import SnagListReportDialog from "@/components/snag-list-report-dialog";
 import { ProjectStorageModal } from "@/components/ProjectStorageModal";
@@ -200,6 +199,7 @@ export default function ProjectSnagList() {
       let fileToUpload = file;
       if (file.type.startsWith("image/") && file.size > 500 * 1024) {
         try {
+          const { default: imageCompression } = await import("browser-image-compression");
           fileToUpload = await imageCompression(file, {
             maxSizeMB: 0.5,
             maxWidthOrHeight: 1920,
