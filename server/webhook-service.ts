@@ -347,7 +347,7 @@ class WebhookService {
   // row a crashed process was holding becomes due again after LEASE_SECONDS.
   private async processDue() {
     const claimed = await db.execute(sql`
-      UPDATE webhook_deliveries SET next_attempt_at = NOW() + make_interval(secs => ${LEASE_SECONDS})
+      UPDATE webhook_deliveries SET next_attempt_at = NOW() + make_interval(secs => ${LEASE_SECONDS}::double precision)
       WHERE id IN (
         SELECT id FROM webhook_deliveries
         WHERE status = 'pending' AND next_attempt_at <= NOW()
@@ -377,7 +377,10 @@ class WebhookService {
   }
 
   private logError(where: string, err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
+    // Drizzle wraps driver errors as "Failed query: ..."; the real reason is on `cause`.
+    const cause = err instanceof Error ? (err as { cause?: unknown }).cause : undefined;
+    const causeMessage = cause instanceof Error ? cause.message : cause ? String(cause) : "";
+    const message = (err instanceof Error ? err.message : String(err)) + (causeMessage ? ` | cause: ${causeMessage}` : "");
     if (/relation "webhook(s|_deliveries)" does not exist/.test(message)) {
       if (!this.missingTablesLogged) {
         console.warn("[Webhooks] tables missing — run: npm run db:migrate-webhooks");
